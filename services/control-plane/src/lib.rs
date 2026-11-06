@@ -706,7 +706,8 @@ mod tests {
 
     #[test]
     fn test_sp05_build_catalog_rejects_unregistered_and_verifies_checksum_and_patch_budget() {
-        use crate::builds::{BuildCatalog, BuildRegistryError, CatalogBuild};
+        use crate::builds::{BuildCatalog, BuildParityStatus, BuildRegistryError, CatalogBuild};
+        use antidetect_core::mode::BrowserIdentityPath;
         use sha2::{Digest, Sha256};
         use std::path::Path;
 
@@ -736,6 +737,8 @@ mod tests {
             ],
             binary_sha256: expected_sha.clone(),
             status: "stable".to_string(),
+            parity_status: BuildParityStatus::Pending,
+            identity_path: BrowserIdentityPath::ForkA,
         };
         assert!(matches!(
             catalog.register_build(bad_build),
@@ -752,8 +755,10 @@ mod tests {
                 "third_party/blink/renderer/core/frame/navigator.cc".to_string(),
                 "third_party/blink/renderer/core/frame/screen.cc".to_string(),
             ],
-            binary_sha256: expected_sha,
+            binary_sha256: expected_sha.clone(),
             status: "stable".to_string(),
+            parity_status: BuildParityStatus::Pending,
+            identity_path: BrowserIdentityPath::ForkA,
         };
         catalog
             .register_build(good_build)
@@ -770,6 +775,55 @@ mod tests {
             .verify_build_before_launch(valid_build_id, binary_bytes)
             .expect("build íntegra do catálogo deve ser aprovada");
         assert_eq!(verified.id, valid_build_id);
+
+        // SP-05-R3 (ALT-003): R-PAR-07 — enquanto parity_status for Pending ou Red, perfil real é bloqueado e sintético é permitido (R-PAR-06)
+        assert_eq!(
+            catalog.verify_build_for_profile_open(valid_build_id, binary_bytes, false),
+            Err(BuildRegistryError::ParityGateClosedForRealProfile {
+                build_id: valid_build_id,
+                parity_status: BuildParityStatus::Pending,
+            })
+        );
+        assert!(catalog
+            .verify_build_for_profile_open(valid_build_id, binary_bytes, true)
+            .is_ok());
+
+        catalog
+            .update_build_parity_status(valid_build_id, BuildParityStatus::Red)
+            .unwrap();
+        assert_eq!(
+            catalog.verify_build_for_profile_open(valid_build_id, binary_bytes, false),
+            Err(BuildRegistryError::ParityGateClosedForRealProfile {
+                build_id: valid_build_id,
+                parity_status: BuildParityStatus::Red,
+            })
+        );
+
+        catalog
+            .update_build_parity_status(valid_build_id, BuildParityStatus::Green)
+            .unwrap();
+        assert!(catalog
+            .verify_build_for_profile_open(valid_build_id, binary_bytes, false)
+            .is_ok());
+
+        // SP-05-R3 (ALT-003): D-20 / R-PAR-03 — tentativa de registrar patch que forja X-Client-Data é recusada
+        let forged_xcd_build = CatalogBuild {
+            id: Uuid::new_v4(),
+            channel: "stable-N".to_string(),
+            chromium_version: "124.0.6367.60".to_string(),
+            patch_set: "forge-x-client-data-variations".to_string(),
+            modified_modules: vec![
+                "third_party/blink/renderer/core/frame/navigator.cc".to_string(),
+            ],
+            binary_sha256: expected_sha,
+            status: "stable".to_string(),
+            parity_status: BuildParityStatus::Green,
+            identity_path: BrowserIdentityPath::ForkA,
+        };
+        assert!(matches!(
+            catalog.register_build(forged_xcd_build),
+            Err(BuildRegistryError::SyntheticXClientDataPatchForbidden { .. })
+        ));
     }
 
     #[test]

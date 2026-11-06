@@ -410,9 +410,28 @@ pub fn load_allowed_patch_modules_from_appendix_b(
     Ok(allowed)
 }
 
+/// Detecta se um identificador de patch, flag ou caminho de módulo tenta forjar, fixar ou injetar
+/// o cabeçalho `X-Client-Data` ou interceptar `variations_http_headers` (`D-20`, `R-PAR-03`).
+pub fn contains_forbidden_x_client_data_forgery(patch_or_module_ref: &str) -> bool {
+    let lower = patch_or_module_ref.to_ascii_lowercase();
+    [
+        "x-client-data",
+        "x_client_data",
+        "xclientdata",
+        "variations_http_headers",
+        "variations_ids_provider",
+        "forge_variations",
+    ]
+    .iter()
+    .any(|forbidden| lower.contains(forbidden))
+}
+
 /// Verifica se um caminho de arquivo modificado em um patch do Chromium é permitido
-/// pelos padrões extraídos do Apêndice B (R-BLD-03 / F18).
+/// pelos padrões extraídos do Apêndice B (R-BLD-03 / F18) e não viola D-20 / R-PAR-03.
 pub fn is_patch_path_allowed(file_path: &str, allowed_patterns: &[String]) -> bool {
+    if contains_forbidden_x_client_data_forgery(file_path) {
+        return false;
+    }
     let normalized = file_path.replace('\\', "/");
     for pattern in allowed_patterns {
         if let Some(prefix) = pattern.strip_suffix('*') {
