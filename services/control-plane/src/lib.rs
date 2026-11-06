@@ -1,8 +1,11 @@
 pub mod audit;
 pub mod auth;
+pub mod builds;
+pub mod canary;
 pub mod idempotency;
 pub mod rbac;
 pub mod routes;
+pub mod scheduler;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -655,5 +658,140 @@ mod tests {
         let _ = sqlx::query("DELETE FROM audit_events")
             .execute(&pool)
             .await;
+    }
+
+    #[test]
+    fn test_sp05_build_catalog_rejects_unregistered_and_verifies_checksum_and_patch_budget() {
+        use crate::builds::{BuildCatalog, BuildRegistryError, CatalogBuild};
+        use sha2::{Digest, Sha256};
+        use std::path::Path;
+
+        let arch_path = Path::new("../../docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md");
+        let mut catalog =
+            BuildCatalog::from_appendix_b(arch_path).expect("deve ler Apêndice B");
+
+        let binary_bytes = b"chromium-124-patched-binary-artifact";
+        let expected_sha = hex::encode(Sha256::digest(binary_bytes));
+        let valid_build_id = Uuid::new_v4();
+
+        // Build fora do catálogo não abre (R-BLD-01)
+        assert_eq!(
+            catalog.verify_build_before_launch(valid_build_id, binary_bytes),
+            Err(BuildRegistryError::BuildNotInCatalog(valid_build_id))
+        );
+
+        // Build com módulo fora do Apêndice B falha ao registrar (R-BLD-03 / F18)
+        let bad_build = CatalogBuild {
+            id: Uuid::new_v4(),
+            channel: "stable-N".to_string(),
+            chromium_version: "124.0.6367.60".to_string(),
+            patch_set: "illegal-tls-patch".to_string(),
+            modified_modules: vec![
+                "third_party/blink/renderer/core/frame/navigator.cc".to_string(),
+                "net/socket/ssl_client_socket_impl.cc".to_string(),
+            ],
+            binary_sha256: expected_sha.clone(),
+            status: "stable".to_string(),
+        };
+        assert!(matches!(
+            catalog.register_build(bad_build),
+            Err(BuildRegistryError::UnauthorizedPatchModule { .. })
+        ));
+
+        // Build com os 2 módulos permitidos do Apêndice B registra e valida checksum (R-BLD-02)
+        let good_build = CatalogBuild {
+            id: valid_build_id,
+            channel: "stable-N".to_string(),
+            chromium_version: "124.0.6367.60".to_string(),
+            patch_set: "fork-a-2mod".to_string(),
+            modified_modules: vec![
+                "third_party/blink/renderer/core/frame/navigator.cc".to_string(),
+                "third_party/blink/renderer/core/frame/screen.cc".to_string(),
+            ],
+            binary_sha256: expected_sha,
+            status: "stable".to_string(),
+        };
+        catalog
+            .register_build(good_build)
+            .expect("build dentro do orçamento deve registrar");
+
+        // Checksum incorreto é rejeitado antes do uso (R-BLD-02)
+        assert!(matches!(
+            catalog.verify_build_before_launch(valid_build_id, b"corrupted-binary"),
+            Err(BuildRegistryError::ChecksumMismatch { .. })
+        ));
+
+        // Checksum íntegro permite abertura
+        let verified = catalog
+            .verify_build_before_launch(valid_build_id, binary_bytes)
+            .expect("build íntegra do catálogo deve ser aprovada");
+        assert_eq!(verified.id, valid_build_id);
+    }
+
+    #[test]
+    fn test_sp05_stratified_scheduler_60_30_10_over_1000_allocations() {
+        use crate::scheduler::{FleetBuildChannel, StratifiedChannelScheduler};
+
+        let mut scheduler = StratifiedChannelScheduler::new(42);
+        let allocations = scheduler.allocate_batch(1000);
+        assert_eq!(allocations.len(), 1000);
+
+        let stable_n = allocations
+            .iter()
+            .filter(|&&c| c == FleetBuildChannel::StableN)
+            .count();
+        let n_minus_1 = allocations
+            .iter()
+            .filter(|&&c| c == FleetBuildChannel::NMinus1)
+            .count();
+        let n_minus_2 = allocations
+            .iter()
+            .filter(|&&c| c == FleetBuildChannel::NMinus2)
+            .count();
+
+        // Amostragem estratificada garante exatamente 600 / 300 / 100 em 1000 alocações
+        assert_eq!(stable_n, 600);
+        assert_eq!(n_minus_1, 300);
+        assert_eq!(n_minus_2, 100);
+    }
+
+    #[test]
+    fn test_sp05_canary_degraded_opens_incident_with_suspected_build() {
+        use crate::canary::{CanaryHealthObservation, CanarySuspectKind, PermanentCanary};
+
+        let canary_profile_id = Uuid::new_v4();
+        let cohort_id = Uuid::new_v4();
+        let canary_build_id = Uuid::new_v4();
+        let fleet_build_id = Uuid::new_v4();
+
+        let canary = PermanentCanary::start_parallel(
+            canary_profile_id,
+            cohort_id,
+            canary_build_id,
+            fleet_build_id,
+        );
+        assert!(canary.is_running_in_parallel);
+
+        // Canário saudável -> nenhum incidente
+        let healthy = CanaryHealthObservation {
+            canary_degraded: false,
+            fleet_degraded: false,
+            symptom: "ok".to_string(),
+            observed_at: Utc::now(),
+        };
+        assert!(canary.evaluate_health(&healthy).is_none());
+
+        // Canário degradado e frota saudável -> abre incidente apontando canary_build_id como suspeito (R-CAN-02)
+        let degraded = CanaryHealthObservation {
+            canary_degraded: true,
+            fleet_degraded: false,
+            symptom: "challenge_rate_spike_on_canary_channel".to_string(),
+            observed_at: Utc::now(),
+        };
+        let incident = canary
+            .evaluate_health(&degraded)
+            .expect("deve abrir incidente quando canário degrada");
+        assert_eq!(incident.suspected_build_id, Some(canary_build_id));
+        assert_eq!(incident.suspect_kind, CanarySuspectKind::CanaryBuildSuspect);
     }
 }

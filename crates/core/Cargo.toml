@@ -22,3 +22,7 @@ windows.workspace = true
 [[test]]
 name = "constraints"
 path = "../../tests/constraints.rs"
+
+[[test]]
+name = "integrity"
+path = "../../tests/integrity/patch_budget.rs"

@@ -3,6 +3,7 @@
 #[doc(hidden)]
 pub use ::core::*;
 
+pub mod cohort;
 pub mod db;
 pub mod lock;
 pub mod mode;
