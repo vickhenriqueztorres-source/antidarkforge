@@ -7,6 +7,7 @@ pub mod cohort;
 pub mod db;
 pub mod lock;
 pub mod mode;
+pub mod parity;
 pub mod profile;
 pub mod telemetry;
 

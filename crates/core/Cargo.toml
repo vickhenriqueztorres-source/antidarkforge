@@ -27,3 +27,7 @@ path = "../../tests/constraints.rs"
 [[test]]
 name = "integrity"
 path = "../../tests/integrity/patch_budget.rs"
+
+[[test]]
+name = "browser_parity"
+path = "../../tests/hints-conformance/browser_parity.rs"
