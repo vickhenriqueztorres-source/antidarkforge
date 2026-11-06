@@ -86,11 +86,11 @@ Resolver de forma cirúrgica o **Problema 2 (Pilha TCP/IP em `socks5` vs. `wireg
 
 ## 5. Critério de Aceitação
 
-- [ ] `config/deployment.yaml` usa `transport: wireguard` nos 3 grupos (`net-a`, `net-b`, `net-c`)
-- [ ] `verify_tcpip_stack_coherence` detecta divergência de SO, TTL (`64` vs `128`) e TCP Window em proxies `socks5` Linux
-- [ ] `verify_tcpip_stack_coherence` registra honestamente o sinal residual de MSS reduzido (`1380` vs `1460`) em `wireguard` (`R-NX-02`)
-- [ ] Tentativa de mascarar SO mantendo `TTL=64` é detectada como `ttl_mismatch = true`
-- [ ] `cargo test -p network` e `cargo clippy -p network --tests -- -D warnings` passam 100%
+- [x] `config/deployment.yaml` usa `transport: wireguard` nos 3 grupos (`net-a`, `net-b`, `net-c`)
+- [x] `verify_tcpip_stack_coherence` detecta divergência de SO, TTL (`64` vs `128`) e TCP Window em proxies `socks5` Linux
+- [x] `verify_tcpip_stack_coherence` registra honestamente o sinal residual de MSS reduzido (`1380` vs `1460`) em `wireguard` (`R-NX-02`)
+- [x] Tentativa de mascarar SO mantendo `TTL=64` é detectada como `ttl_mismatch = true`
+- [x] `cargo test -p network` e `cargo clippy -p network --tests -- -D warnings` passam 100%
 
 ---
 

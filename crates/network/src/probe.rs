@@ -1,4 +1,5 @@
 //! Probe de saída vinculado ao túnel (`R-NET-22`): impossível executar probe pela rede direta do host por construção.
+//! Também reexporta e integra a sonda de coerência da pilha TCP/IP (`verify_tcpip_stack_coherence`, `SP-19`).
 
 use std::net::IpAddr;
 
@@ -6,6 +7,10 @@ use antidetect_core::mode::GroupTransport;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+pub use crate::traffic::{
+    verify_tcpip_stack_coherence, TcpIpStackCoherenceInput, TcpIpStackCoherenceReport,
+};
 
 /// Erros do probe atravessando o túnel (`R-NET-22`).
 #[derive(Debug, Error, PartialEq, Eq)]

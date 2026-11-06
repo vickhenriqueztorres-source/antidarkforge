@@ -30,7 +30,7 @@ deployment:
         host: host-03
         city: "Belo Horizonte"
         asn: "AS262607"
-        transport: socks5
+        transport: wireguard
         probe:
           tcpip_endpoint: "https://probe.internal.local/tcpip"
           latency_alert_ms: 90

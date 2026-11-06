@@ -902,4 +902,315 @@ mod tests {
         assert_eq!(health.verified_egress_ip, proxy_ok.egress_ip);
         live_provider.teardown(&plan);
     }
+
+    #[test]
+    fn test_sp19_functional_verify_tcpip_stack_coherence_wireguard_vs_socks5_and_deployment_yaml() {
+        use std::path::PathBuf;
+        use antidetect_core::mode::{FullDeploymentFile, GroupTransport};
+        use crate::probe::verify_tcpip_stack_coherence as probe_verify_coherence;
+        use crate::traffic::{
+            audit_deployment_groups_wireguard, verify_tcpip_stack_coherence,
+            TcpIpStackCoherenceInput,
+        };
+
+        // 1. Valida que config/deployment.yaml possui net-a, net-b e net-c todos em wireguard (D-12 / SP-19)
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let deployment_path = manifest_dir.join("../../config/deployment.yaml");
+        let deployment = FullDeploymentFile::from_config_file(&deployment_path)
+            .expect("config/deployment.yaml deve ser carregado e validado com sucesso");
+        let spec = deployment
+            .deployment
+            .as_ref()
+            .expect("bloco deployment presente");
+        assert_eq!(spec.network.groups.len(), 3);
+        for expected_id in ["net-a", "net-b", "net-c"] {
+            let grp = spec
+                .network
+                .groups
+                .iter()
+                .find(|g| g.id == expected_id)
+                .unwrap_or_else(|| panic!("grupo {expected_id} deve existir em deployment.yaml"));
+            assert_eq!(
+                grp.transport,
+                GroupTransport::Wireguard,
+                "D-12 / SP-19: grupo {} deve usar wireguard para preservar pilha TCP/IP nativa do Windows 11",
+                expected_id
+            );
+        }
+        assert!(
+            audit_deployment_groups_wireguard(&deployment).is_empty(),
+            "nenhum alerta de socks5 deve existir quando todos os grupos usam wireguard"
+        );
+
+        // 2. Valida verify_tcpip_stack_coherence para WireGuard nativo Windows 11 (TTL=128, Window=64240, MSS=1380)
+        let wg_input = TcpIpStackCoherenceInput {
+            group_id: "net-b".to_string(),
+            transport: GroupTransport::Wireguard,
+            declared_os_class: "Windows".to_string(),
+            observed_exit_os_class: "Windows".to_string(),
+            observed_ttl: 128,
+            observed_mss: 1380,
+            observed_tcp_window: 64240,
+        };
+        let wg_rep = verify_tcpip_stack_coherence(&wg_input);
+        assert_eq!(wg_rep, probe_verify_coherence(&wg_input));
+        assert!(wg_rep.stack_coherent);
+        assert!(wg_rep.host_tcp_stack_preserved);
+        assert!(!wg_rep.os_mismatch);
+        assert!(!wg_rep.ttl_mismatch);
+        assert!(!wg_rep.window_mismatch);
+        assert!(!wg_rep.pmtu_anomaly);
+        assert!(!wg_rep.blocks_execution);
+        assert_eq!(wg_rep.computed_proxy_score, 100.0);
+        assert_eq!(wg_rep.residual_mss_bytes, Some(1380));
+        assert_eq!(wg_rep.mss_reduction_from_ethernet, 80);
+        assert!(
+            wg_rep
+                .residual_tunnel_mss_signal
+                .as_deref()
+                .unwrap_or("")
+                .contains("R-NX-02"),
+            "R-NX-02: sinal residual de redução de MSS deve ser registrado honestamente"
+        );
+        assert!(
+            wg_rep
+                .residual_tunnel_mss_signal
+                .as_deref()
+                .unwrap_or("")
+                .contains("MSS=1380 vs 1460"),
+            "R-NX-02: sinal residual deve registrar MSS=1380 vs 1460"
+        );
+        assert!(wg_rep.alerts.is_empty());
+        assert!(wg_rep.recommendation.is_none());
+
+        // 3. Valida verify_tcpip_stack_coherence para SOCKS5 em servidor Linux (TTL=64, Window=29200, MSS=1460)
+        let socks_input = TcpIpStackCoherenceInput {
+            group_id: "net-c-legacy-socks".to_string(),
+            transport: GroupTransport::Socks5,
+            declared_os_class: "Windows".to_string(),
+            observed_exit_os_class: "Linux".to_string(),
+            observed_ttl: 64,
+            observed_mss: 1460,
+            observed_tcp_window: 29200,
+        };
+        let socks_rep = verify_tcpip_stack_coherence(&socks_input);
+        assert!(!socks_rep.stack_coherent);
+        assert!(!socks_rep.host_tcp_stack_preserved);
+        assert!(socks_rep.os_mismatch);
+        assert!(socks_rep.ttl_mismatch);
+        assert!(socks_rep.window_mismatch);
+        assert!(!socks_rep.pmtu_anomaly);
+        assert!(
+            !socks_rep.blocks_execution,
+            "R-NX-03: divergência na sonda passiva gera alerta e reduz score mas não bloqueia execução por padrão"
+        );
+        assert_eq!(socks_rep.computed_proxy_score, 75.0);
+        assert!(socks_rep.residual_tunnel_mss_signal.is_none());
+        assert!(!socks_rep.alerts.is_empty());
+        assert!(socks_rep
+            .recommendation
+            .as_deref()
+            .unwrap_or("")
+            .contains("Use sempre wireguard em vez de socks5"));
+    }
+
+    #[test]
+    fn test_sp19_security_spoofed_os_string_with_linux_ttl64_or_window_is_detected() {
+        use antidetect_core::mode::GroupTransport;
+        use crate::traffic::{verify_tcpip_stack_coherence, TcpIpStackCoherenceInput};
+
+        // Caso A: Proxy tenta falsificar observed_exit_os_class = "Windows", mas entrega TTL=64 de kernel Linux
+        let spoof_ttl = TcpIpStackCoherenceInput {
+            group_id: "net-spoof-ttl".to_string(),
+            transport: GroupTransport::Socks5,
+            declared_os_class: "Windows".to_string(),
+            observed_exit_os_class: "Windows".to_string(),
+            observed_ttl: 64,
+            observed_mss: 1460,
+            observed_tcp_window: 64240,
+        };
+        let rep_ttl = verify_tcpip_stack_coherence(&spoof_ttl);
+        assert!(!rep_ttl.os_mismatch);
+        assert!(
+            rep_ttl.ttl_mismatch,
+            "TTL=64 deve ser detectado como assinatura Linux mesmo quando o proxy reporta string 'Windows'"
+        );
+        assert!(!rep_ttl.stack_coherent);
+        assert!(!rep_ttl.host_tcp_stack_preserved);
+        assert_eq!(rep_ttl.computed_proxy_score, 75.0);
+        assert!(rep_ttl.recommendation.is_some());
+
+        // Caso B: Endpoint reporta "Windows" e altera TTL para 120, mas mantém TCP Window Size Linux (29200)
+        let spoof_win = TcpIpStackCoherenceInput {
+            group_id: "net-spoof-win".to_string(),
+            transport: GroupTransport::Wireguard,
+            declared_os_class: "Windows".to_string(),
+            observed_exit_os_class: "Windows".to_string(),
+            observed_ttl: 120,
+            observed_mss: 1380,
+            observed_tcp_window: 29200,
+        };
+        let rep_win = verify_tcpip_stack_coherence(&spoof_win);
+        assert!(!rep_win.os_mismatch);
+        assert!(!rep_win.ttl_mismatch);
+        assert!(
+            rep_win.window_mismatch,
+            "Janela TCP 29200 de kernel Linux deve ser detectada mesmo com TTL=120 e string 'Windows'"
+        );
+        assert!(!rep_win.stack_coherent);
+        assert!(!rep_win.host_tcp_stack_preserved);
+        assert_eq!(rep_win.computed_proxy_score, 75.0);
+    }
+
+    #[test]
+    fn test_sp19_stress_1500_concurrent_tcpip_probes_across_15_channels() {
+        use std::thread;
+        use antidetect_core::mode::GroupTransport;
+        use crate::interface::{
+            GroupTransportDescriptor, GroupTransportRouter, GroupTunnelCredential,
+        };
+        use crate::traffic::{verify_tcpip_stack_coherence, TcpIpStackCoherenceInput};
+        use vault::EnvelopeVault;
+
+        let wfp = Arc::new(InMemoryWfpEngine::new());
+        let vault = EnvelopeVault::new([0x59u8; 32]).expect("KEK válida");
+        let mut router = GroupTransportRouter::new(wfp, vault.clone());
+
+        for (idx, group_id) in ["net-a", "net-b", "net-c"].iter().enumerate() {
+            let cred = GroupTunnelCredential::seal_for_group(
+                &vault,
+                group_id,
+                format!("wg-secret-key-{group_id}").as_bytes(),
+            )
+            .unwrap();
+            router.register_group(GroupTransportDescriptor {
+                group_id: (*group_id).to_string(),
+                transport: GroupTransport::Wireguard,
+                adapter: HostInterfaceDescriptor {
+                    interface_id: Uuid::new_v4(),
+                    interface_index: 30 + idx as u32,
+                    name: format!("wg-{group_id}"),
+                    line_label: format!("line-{group_id}"),
+                    link_up: true,
+                    local_ip: Some(IpAddr::from_str(&format!("10.77.{}.2", idx + 1)).unwrap()),
+                    expected_egress_ip: Some(
+                        IpAddr::from_str(&format!("177.88.{}.10", idx + 1)).unwrap(),
+                    ),
+                },
+                credential: cred,
+                local_socks5_port: None,
+                observed_mss: 1380,
+            });
+        }
+
+        let shared_router = Arc::new(router);
+        let mut handles = Vec::with_capacity(15);
+
+        for ch_idx in 0..15usize {
+            let router_ref = Arc::clone(&shared_router);
+            handles.push(thread::spawn(move || {
+                let groups = ["net-a", "net-b", "net-c"];
+                let assigned_group = groups[ch_idx % 3];
+                let sid = format!("S-1-5-21-7000-8000-{}", 2000 + ch_idx);
+                for iter in 0..100u16 {
+                    let profile_id = Uuid::new_v4();
+                    let route = router_ref
+                        .route_profile_to_group(profile_id, &sid, assigned_group)
+                        .expect("roteamento WireGuard concorrente deve ter sucesso");
+                    assert_eq!(route.transport, GroupTransport::Wireguard);
+                    assert!(route.host_tcp_stack_preserved);
+
+                    let input = TcpIpStackCoherenceInput {
+                        group_id: assigned_group.to_string(),
+                        transport: GroupTransport::Wireguard,
+                        declared_os_class: "Windows".to_string(),
+                        observed_exit_os_class: "Windows".to_string(),
+                        observed_ttl: 128 - ((iter % 12) as u8),
+                        observed_mss: 1380,
+                        observed_tcp_window: if iter.is_multiple_of(2) { 64240 } else { 65535 },
+                    };
+                    let report = verify_tcpip_stack_coherence(&input);
+                    assert!(report.stack_coherent);
+                    assert!(report.host_tcp_stack_preserved);
+                    assert_eq!(report.mss_reduction_from_ethernet, 80);
+                    assert_eq!(report.computed_proxy_score, 100.0);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join()
+                .expect("nenhuma thread das 1.500 sondas concorrentes pode entrar em pânico");
+        }
+    }
+
+    #[test]
+    fn test_sp19_chaos_pmtu_degradation_and_probe_endpoint_outage_preserve_fail_closed_ip_check() {
+        use antidetect_core::mode::GroupTransport;
+        use crate::probe::{
+            execute_tunnel_bound_probe, verify_tcpip_stack_coherence, EstablishedTunnelHandle,
+            TcpIpStackCoherenceInput, TunnelProbeError,
+        };
+
+        // 1. Caos PMTU: degradação extrema de MTU no túnel (MSS=1100 < 1220) gera alerta de anomalia PMTU sem bloquear (R-NX-02, R-NX-03)
+        let degraded_pmtu_input = TcpIpStackCoherenceInput {
+            group_id: "net-a".to_string(),
+            transport: GroupTransport::Wireguard,
+            declared_os_class: "Windows".to_string(),
+            observed_exit_os_class: "Windows".to_string(),
+            observed_ttl: 124,
+            observed_mss: 1100,
+            observed_tcp_window: 64240,
+        };
+        let pmtu_rep = verify_tcpip_stack_coherence(&degraded_pmtu_input);
+        assert!(pmtu_rep.pmtu_anomaly);
+        assert!(!pmtu_rep.stack_coherent);
+        assert!(pmtu_rep.host_tcp_stack_preserved);
+        assert!(!pmtu_rep.blocks_execution);
+        assert_eq!(pmtu_rep.mss_reduction_from_ethernet, 360);
+        assert!(pmtu_rep
+            .alerts
+            .iter()
+            .any(|a| a.contains("anomalia de PMTU/MSS")));
+        assert!(pmtu_rep.recommendation.is_some());
+
+        // 2. Caos no túnel: mesmo com sonda TCP/IP passiva não bloqueante, o probe de IP vinculado ao túnel (R-NET-22) permanece fail-closed
+        let profile_id = Uuid::new_v4();
+        let expected_ip = IpAddr::from_str("177.54.144.10").unwrap();
+        let leaked_ip = IpAddr::from_str("200.150.10.99").unwrap();
+
+        // Link do túnel caído -> bloqueado fail-closed
+        assert_eq!(
+            EstablishedTunnelHandle::establish_checked(
+                profile_id,
+                "wg-net-a",
+                GroupTransport::Wireguard,
+                21,
+                false,
+                expected_ip
+            ),
+            Err(TunnelProbeError::TunnelNotEstablished {
+                endpoint_id: "wg-net-a".to_string(),
+                tunnel_interface_index: 21,
+            })
+        );
+
+        // Link ativo, mas IP de saída divergente -> bloqueado fail-closed
+        let handle = EstablishedTunnelHandle::establish_checked(
+            profile_id,
+            "wg-net-a",
+            GroupTransport::Wireguard,
+            21,
+            true,
+            expected_ip,
+        )
+        .unwrap();
+        assert_eq!(
+            execute_tunnel_bound_probe(&handle, leaked_ip),
+            Err(TunnelProbeError::TunnelEgressMismatch {
+                expected: expected_ip,
+                observed: leaked_ip,
+            })
+        );
+    }
 }
