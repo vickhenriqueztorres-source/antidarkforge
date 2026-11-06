@@ -1,9 +1,15 @@
+use std::collections::HashMap;
+use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
+use antidetect_core::mode::GroupTransport;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+use vault::{EnvelopeVault, VaultError};
 
+use crate::provider::{DnsPolicy, Ipv6Policy, WebRtcPolicy};
 use crate::wfp::{WfpEngine, WfpError, WfpInterfaceBindRule};
 
 /// Estado de uma interface de rede física/virtual do host (§6.1).
@@ -31,7 +37,165 @@ pub struct InterfaceBindingResult {
     pub delivers_network_separation: bool,
 }
 
-/// Erros de vinculação de interface e verificação de link/egress (R-RN-01..05, F21).
+/// Credencial de túnel (chave privada WireGuard ou senha SOCKS5) selada no Vault (R-HYB-11, R-NET-05).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTunnelCredential {
+    pub group_id: String,
+    pub sealed_envelope: Vec<u8>,
+}
+
+impl fmt::Debug for GroupTunnelCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupTunnelCredential")
+            .field("group_id", &self.group_id)
+            .field("sealed_envelope", &"[REDACTED_TUNNEL_CREDENTIAL_R_HYB_11]")
+            .finish()
+    }
+}
+
+impl GroupTunnelCredential {
+    /// Cifra a credencial do túnel no `EnvelopeVault` vinculada ao `group_id` como AAD (R-HYB-11).
+    pub fn seal_for_group(
+        vault: &EnvelopeVault,
+        group_id: &str,
+        secret_bytes: &[u8],
+    ) -> Result<Self, InterfaceBindError> {
+        let sealed = vault
+            .seal_bytes(secret_bytes, group_id.as_bytes())
+            .map_err(|e| InterfaceBindError::VaultCredentialError(e.to_string()))?;
+        Ok(Self {
+            group_id: group_id.to_string(),
+            sealed_envelope: sealed,
+        })
+    }
+
+    /// Desencapsula a credencial apenas em memória para o motor do túnel (nunca em `argv` — R-NET-05).
+    pub fn unseal_in_memory(&self, vault: &EnvelopeVault) -> Result<Vec<u8>, InterfaceBindError> {
+        vault
+            .unseal_bytes(&self.sealed_envelope, self.group_id.as_bytes())
+            .map_err(|e: VaultError| InterfaceBindError::VaultCredentialError(e.to_string()))
+    }
+}
+
+/// Descritor de grupo de rede (`net-a`, `net-b`, `net-c`) com transporte `wireguard` ou `socks5` (SP-07-R2 / R-NX-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTransportDescriptor {
+    pub group_id: String,
+    pub transport: GroupTransport,
+    pub adapter: HostInterfaceDescriptor,
+    pub credential: GroupTunnelCredential,
+    pub local_socks5_port: Option<u16>,
+    pub observed_mss: u16,
+}
+
+/// Resultado do roteamento por grupo e transporte (SP-07-R2 / R-NX-01, R-NX-02, D-12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTransportRouteResult {
+    pub group_id: String,
+    pub transport: GroupTransport,
+    pub interface_binding: InterfaceBindingResult,
+    pub dns_policy: DnsPolicy,
+    pub webrtc_policy: WebRtcPolicy,
+    pub ipv6_policy: Ipv6Policy,
+    /// `true` para `wireguard` (pilha TCP/IP real do Windows do host preservada); `false` para `socks5` (R-NX-02).
+    pub host_tcp_stack_preserved: bool,
+    /// Registro explícito do sinal residual de MSS reduzido no transporte `wireguard` (R-NX-02).
+    pub residual_tunnel_mss_signal: Option<String>,
+    pub chromium_flags: Vec<String>,
+}
+
+/// Roteador de transporte por grupo (`wireguard` e `socks5`) da ALT-002 (SP-07-R2).
+pub struct GroupTransportRouter {
+    wfp: Arc<dyn WfpEngine>,
+    vault: EnvelopeVault,
+    groups: HashMap<String, GroupTransportDescriptor>,
+}
+
+impl GroupTransportRouter {
+    pub fn new(wfp: Arc<dyn WfpEngine>, vault: EnvelopeVault) -> Self {
+        Self {
+            wfp,
+            vault,
+            groups: HashMap::new(),
+        }
+    }
+
+    pub fn register_group(&mut self, descriptor: GroupTransportDescriptor) {
+        self.groups.insert(descriptor.group_id.clone(), descriptor);
+    }
+
+    /// Vincula um perfil ao adaptador do seu grupo e prepara o transporte (`wireguard` ou `socks5`) (R-NX-01, R-NX-02, R-HYB-11).
+    pub fn route_profile_to_group(
+        &self,
+        profile_id: Uuid,
+        process_sid: &str,
+        group_id: &str,
+    ) -> Result<GroupTransportRouteResult, InterfaceBindError> {
+        let group = self
+            .groups
+            .get(group_id)
+            .ok_or_else(|| InterfaceBindError::GroupNotFound(group_id.to_string()))?;
+
+        // R-HYB-11 / R-NET-05: Desbloqueia e valida a credencial em memória via Vault (nunca vai para argv)
+        let decrypted_secret = group.credential.unseal_in_memory(&self.vault)?;
+        if decrypted_secret.is_empty() {
+            return Err(InterfaceBindError::VaultCredentialError(
+                "credencial desencapsulada do túnel está vazia".to_string(),
+            ));
+        }
+
+        let all_interfaces: Vec<HostInterfaceDescriptor> =
+            self.groups.values().map(|g| g.adapter.clone()).collect();
+
+        // R-NX-01: Prende o perfil ao adaptador do grupo pelo binding de interface do SP-07 (WFP por SID)
+        let binding = bind_profile_to_interface(
+            self.wfp.as_ref(),
+            profile_id,
+            process_sid,
+            Some(group.adapter.interface_id),
+            &all_interfaces,
+        )?;
+
+        let mut chromium_flags = vec![
+            "--disable-background-networking".to_string(),
+            "--disable-component-update".to_string(),
+            "--no-pings".to_string(),
+            "--remote-debugging-port=0".to_string(),
+        ];
+
+        let (host_tcp_stack_preserved, residual_tunnel_mss_signal) = match group.transport {
+            GroupTransport::Wireguard => {
+                // R-NX-02: Com WireGuard, quem abre o TCP é o Windows do host (pilha real),
+                // mas o MSS menor (ex.: 1380) revela túnel e DEVE ser registrado como sinal residual.
+                let signal = format!(
+                    "R-NX-02: transporte wireguard no grupo '{}' preserva pilha TCP/IP do Windows, mas MSS={} (< 1460) é sinal residual de túnel registrado",
+                    group.group_id, group.observed_mss
+                );
+                (true, Some(signal))
+            }
+            GroupTransport::Socks5 => {
+                let port = group.local_socks5_port.unwrap_or(1080);
+                // R-NET-05: Em socks5, aponta para o endpoint local sem credenciais em argv
+                chromium_flags.push(format!("--proxy-server=socks5://127.0.0.1:{port}"));
+                (false, None)
+            }
+        };
+
+        Ok(GroupTransportRouteResult {
+            group_id: group.group_id.clone(),
+            transport: group.transport,
+            interface_binding: binding,
+            dns_policy: DnsPolicy::TunnelResolverOnlyWithDohOff,
+            webrtc_policy: WebRtcPolicy::DisableNonProxiedUdp,
+            ipv6_policy: Ipv6Policy::BlockBySidMandatory,
+            host_tcp_stack_preserved,
+            residual_tunnel_mss_signal,
+            chromium_flags,
+        })
+    }
+}
+
+/// Erros de vinculação de interface e verificação de link/egress (R-RN-01..05, F21, SP-07-R2).
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum InterfaceBindError {
     #[error("R-RN-01: interface_id é obrigatório quando o host possui mais de uma interface ativa ({active_count} ativas)")]
@@ -39,6 +203,12 @@ pub enum InterfaceBindError {
 
     #[error("interface {0} não encontrada no inventário do host")]
     InterfaceNotFound(Uuid),
+
+    #[error("grupo de rede '{0}' não encontrado no roteador (SP-07-R2)")]
+    GroupNotFound(String),
+
+    #[error("erro ao validar credencial do túnel no Vault (R-HYB-11): {0}")]
+    VaultCredentialError(String),
 
     #[error("F21 / R-RN-04: interface {interface_id} ('{name}') está sem link ativo — abertura bloqueada (fail-closed)")]
     InterfaceLinkDown { interface_id: Uuid, name: String },

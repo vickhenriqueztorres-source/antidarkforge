@@ -146,4 +146,117 @@ mod tests {
             ))
         ));
     }
+
+    #[test]
+    fn test_sp07_r2_group_transport_router_wireguard_and_socks5_with_vault_credentials() {
+        use antidetect_core::mode::GroupTransport;
+        use crate::interface::{
+            GroupTransportDescriptor, GroupTransportRouter, GroupTunnelCredential,
+        };
+        use vault::EnvelopeVault;
+
+        let wfp = Arc::new(InMemoryWfpEngine::new());
+        let vault = EnvelopeVault::new([0x77u8; 32]).expect("KEK válida");
+        let mut router = GroupTransportRouter::new(wfp.clone(), vault.clone());
+
+        let wg_cred = GroupTunnelCredential::seal_for_group(
+            &vault,
+            "net-a",
+            b"wg-private-key-secret-net-a",
+        )
+        .expect("deve selar credencial wireguard no Vault");
+
+        // Debug não expõe a chave privada do túnel (R-HYB-11)
+        let dbg_cred = format!("{wg_cred:?}");
+        assert!(!dbg_cred.contains("wg-private-key-secret-net-a"));
+        assert!(dbg_cred.contains("REDACTED_TUNNEL_CREDENTIAL_R_HYB_11"));
+
+        let socks_cred = GroupTunnelCredential::seal_for_group(
+            &vault,
+            "net-c",
+            b"socks5-password-secret-net-c",
+        )
+        .expect("deve selar credencial socks5 no Vault");
+
+        let wg_iface_id = Uuid::new_v4();
+        let socks_iface_id = Uuid::new_v4();
+
+        router.register_group(GroupTransportDescriptor {
+            group_id: "net-a".to_string(),
+            transport: GroupTransport::Wireguard,
+            adapter: HostInterfaceDescriptor {
+                interface_id: wg_iface_id,
+                interface_index: 21,
+                name: "wg-net-a".to_string(),
+                line_label: "tunnel-net-a".to_string(),
+                link_up: true,
+                local_ip: Some(IpAddr::from_str("10.66.1.2").unwrap()),
+                expected_egress_ip: Some(IpAddr::from_str("177.54.144.10").unwrap()),
+            },
+            credential: wg_cred,
+            local_socks5_port: None,
+            observed_mss: 1380,
+        });
+
+        router.register_group(GroupTransportDescriptor {
+            group_id: "net-c".to_string(),
+            transport: GroupTransport::Socks5,
+            adapter: HostInterfaceDescriptor {
+                interface_id: socks_iface_id,
+                interface_index: 23,
+                name: "tun-net-c".to_string(),
+                line_label: "tunnel-net-c".to_string(),
+                link_up: true,
+                local_ip: Some(IpAddr::from_str("10.66.3.2").unwrap()),
+                expected_egress_ip: Some(IpAddr::from_str("189.12.88.30").unwrap()),
+            },
+            credential: socks_cred,
+            local_socks5_port: Some(1083),
+            observed_mss: 1460,
+        });
+
+        // 1. Transporte WireGuard (net-a): prende perfil ao adaptador 21, preserva pilha TCP/IP do Windows e registra MSS reduzido como sinal residual (R-NX-01, R-NX-02)
+        let sid_a = "S-1-5-21-9000-1000-2001";
+        let route_a = router
+            .route_profile_to_group(Uuid::new_v4(), sid_a, "net-a")
+            .expect("roteamento wireguard net-a deve funcionar");
+        assert_eq!(route_a.transport, GroupTransport::Wireguard);
+        assert!(route_a.host_tcp_stack_preserved);
+        assert!(
+            route_a
+                .residual_tunnel_mss_signal
+                .as_deref()
+                .unwrap_or("")
+                .contains("MSS=1380"),
+            "R-NX-02: sinal residual de MSS reduzido deve ser registrado"
+        );
+        assert_eq!(
+            wfp.evaluate_connect(sid_a, 21).unwrap(),
+            WfpAction::Permit
+        );
+        assert_eq!(
+            wfp.evaluate_connect(sid_a, 23).unwrap(),
+            WfpAction::Block,
+            "R-NX-01: perfil do grupo net-a não pode sair pelo adaptador de outro grupo"
+        );
+
+        // 2. Transporte SOCKS5 (net-c): usa endpoint local sem credenciais em argv (R-NET-05, D-12)
+        let sid_c = "S-1-5-21-9000-1000-2003";
+        let route_c = router
+            .route_profile_to_group(Uuid::new_v4(), sid_c, "net-c")
+            .expect("roteamento socks5 net-c deve funcionar");
+        assert_eq!(route_c.transport, GroupTransport::Socks5);
+        assert!(!route_c.host_tcp_stack_preserved);
+        assert!(route_c.residual_tunnel_mss_signal.is_none());
+        assert!(route_c
+            .chromium_flags
+            .iter()
+            .any(|f| f == "--proxy-server=socks5://127.0.0.1:1083"));
+        for flag in &route_c.chromium_flags {
+            assert!(
+                !flag.contains("socks5-password-secret"),
+                "R-NET-05: credencial nunca pode aparecer em argv"
+            );
+        }
+    }
 }
