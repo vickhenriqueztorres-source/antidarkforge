@@ -1,14 +1,17 @@
 //! Camada de rede: abstração `NetworkProvider`, `DirectProvider`, `ProxiedProvider`, vinculação de interface e WFP por SID.
 
 pub mod allowlist;
+pub mod bypass;
 pub mod direct;
 pub mod dns;
+pub mod etw;
 pub mod interface;
 pub mod ipv6;
 pub mod provider;
 pub mod proxied;
 pub mod qos;
 pub mod rtt;
+pub mod traffic;
 pub mod webrtc;
 pub mod wfp;
 
@@ -523,5 +526,217 @@ mod tests {
             compute_rtt_baseline(host_id, Some("net-a"), &samples).expect("baseline net-a");
         assert_eq!(baseline.median_rtt_ms, 26.0);
         assert_eq!(baseline.p95_rtt_ms, 30.0);
+    }
+
+    #[test]
+    fn test_sp09_and_sp09_r2_etw_bypass_quarantine_traffic_anomalies_tcpip_probe_and_cross_channel()
+    {
+        use chrono::Utc;
+        use crate::bypass::{
+            ActiveRunBinding, AlertSeverity, BypassDetector, ProfileContainmentStatus,
+        };
+        use crate::etw::{DiskBackedEtwSession, EtwError, EtwNetworkEvent, ETW_REQUIRED_PROVIDERS};
+        use crate::traffic::{
+            compute_proxy_group_score, evaluate_cohort_traffic_deviation,
+            evaluate_passive_tcpip_probe, evaluate_profile_connection_limit,
+            evaluate_proxy_latency_and_country, retention_days_for_decision, ProxyAllocationError,
+            ProxyAllocationVerdict, RETENTION_DAYS_ALLOWED, RETENTION_DAYS_BLOCKED_OR_OBSERVED,
+        };
+
+        // 1. ETW com os 3 provedores da §6.15.2, buffer em disco sem perda e R-RN-22 / R-SEC-16
+        let spool_file =
+            std::env::temp_dir().join(format!("etw_spool_{}.jsonl", Uuid::new_v4()));
+        let mut etw = DiskBackedEtwSession::new(&spool_file).expect("sessão ETW em disco");
+        assert_eq!(etw.active_providers().len(), 3);
+        for req_prov in ETW_REQUIRED_PROVIDERS {
+            assert!(etw.active_providers().contains(&req_prov.to_string()));
+        }
+
+        let profile_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let tracked_sid = "S-1-5-21-5000-6000-1001".to_string();
+        let bypass_sid = "S-1-5-21-5000-6000-1002".to_string();
+        let bypass_profile_id = Uuid::new_v4();
+
+        // R-RN-22: Evento sem domínio resolvido é recusado
+        let missing_domain_ev = EtwNetworkEvent {
+            event_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            provider_name: "Microsoft-Windows-TCPIP".to_string(),
+            process_sid: tracked_sid.clone(),
+            pid: 5100,
+            remote_ip: IpAddr::from_str("142.250.190.46").unwrap(),
+            remote_port: 443,
+            protocol: "tcp".to_string(),
+            resolved_domain: "   ".to_string(),
+            bytes_up: 1024,
+            bytes_down: 4096,
+            decision: "allowed".to_string(),
+        };
+        assert_eq!(
+            etw.record_event(missing_domain_ev),
+            Err(EtwError::MissingResolvedDomain)
+        );
+
+        let valid_ev = EtwNetworkEvent {
+            event_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            provider_name: "Microsoft-Windows-DNS-Client".to_string(),
+            process_sid: tracked_sid.clone(),
+            pid: 5100,
+            remote_ip: IpAddr::from_str("142.250.190.46").unwrap(),
+            remote_port: 443,
+            protocol: "tcp".to_string(),
+            resolved_domain: "secret-studio-host.youtube.com".to_string(),
+            bytes_up: 2048,
+            bytes_down: 8192,
+            decision: "allowed".to_string(),
+        };
+        // R-SEC-16: Debug nunca exibe o domínio
+        let dbg_ev = format!("{valid_ev:?}");
+        assert!(!dbg_ev.contains("secret-studio-host.youtube.com"));
+        assert!(dbg_ev.contains("REDACTED_R_SEC_16"));
+
+        etw.record_event(valid_ev.clone()).expect("grava no spool");
+        assert_eq!(etw.queued_len(), 1);
+
+        // Falha de escrita não descarta o evento: permanece na fila e no disco para retentativa
+        let flushed_err = etw
+            .flush_with_retry(|_| Err("banco temporariamente indisponível".to_string()))
+            .unwrap();
+        assert_eq!(flushed_err, 0);
+        assert_eq!(etw.queued_len(), 1);
+
+        let flushed_ok = etw.flush_with_retry(|_| Ok(())).unwrap();
+        assert_eq!(flushed_ok, 1);
+        assert_eq!(etw.queued_len(), 0);
+        let _ = std::fs::remove_file(&spool_file);
+
+        // 2. BypassDetector: atribuição por SID + run_id (R-RN-20); processo fora do run gera alerta High (R-RN-21) e quarentena (R-RN-35)
+        let mut detector = BypassDetector::new();
+        detector.register_active_run(ActiveRunBinding {
+            run_id,
+            profile_id,
+            process_sid: tracked_sid.clone(),
+            pid: 5100,
+            channel_id: Some("UC_CHANNEL_ALPHA".to_string()),
+        });
+        detector.register_profile_sid(bypass_profile_id, bypass_sid.clone());
+
+        let attr_ok = detector.evaluate_etw_event(&valid_ev);
+        assert_eq!(attr_ok.run_id, Some(run_id));
+        assert!(!attr_ok.is_bypass);
+        assert_eq!(attr_ok.alert_severity, None);
+        assert_eq!(
+            detector.profile_containment_status(profile_id),
+            ProfileContainmentStatus::Normal
+        );
+
+        let rogue_ev = EtwNetworkEvent {
+            event_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            provider_name: "Microsoft-Windows-Kernel-Network".to_string(),
+            process_sid: bypass_sid,
+            pid: 9999,
+            remote_ip: IpAddr::from_str("198.51.100.88").unwrap(),
+            remote_port: 443,
+            protocol: "tcp".to_string(),
+            resolved_domain: "rogue-out-of-run.example.com".to_string(),
+            bytes_up: 512,
+            bytes_down: 512,
+            decision: "blocked".to_string(),
+        };
+        let attr_bypass = detector.evaluate_etw_event(&rogue_ev);
+        assert_eq!(attr_bypass.run_id, None);
+        assert!(attr_bypass.is_bypass);
+        assert_eq!(
+            attr_bypass.alert_severity,
+            Some(AlertSeverity::High),
+            "R-RN-21: conexão sem run_id deve abrir alerta de severidade alta"
+        );
+        assert_eq!(
+            detector.profile_containment_status(bypass_profile_id),
+            ProfileContainmentStatus::Quarantined,
+            "R-RN-35: bypass confirmado deve colocar o perfil em quarentena"
+        );
+
+        // 3. Retenção (R-RN-23), desvio 5x da mediana do cohort (R-RN-25) e limite de 200 conexões (R-RN-27)
+        assert_eq!(retention_days_for_decision("allowed"), RETENTION_DAYS_ALLOWED);
+        assert_eq!(
+            retention_days_for_decision("blocked"),
+            RETENTION_DAYS_BLOCKED_OR_OBSERVED
+        );
+        assert_eq!(
+            retention_days_for_decision("observed"),
+            RETENTION_DAYS_BLOCKED_OR_OBSERVED
+        );
+
+        let peer_bytes = [100_000_000u64, 110_000_000, 120_000_000, 90_000_000, 100_000_000]; // mediana = 100 MB
+        assert!(evaluate_cohort_traffic_deviation(profile_id, 400_000_000, &peer_bytes).is_none());
+        let alert_5x = evaluate_cohort_traffic_deviation(profile_id, 550_000_000, &peer_bytes)
+            .expect("R-RN-25: >5x a mediana deve gerar alerta");
+        assert_eq!(alert_5x.rule_id, "R-RN-25");
+
+        assert!(evaluate_profile_connection_limit(profile_id, 200).is_none());
+        let alert_conns = evaluate_profile_connection_limit(profile_id, 201)
+            .expect("R-RN-27: >200 conexões deve gerar alerta");
+        assert_eq!(alert_conns.rule_id, "R-RN-27");
+
+        // 4. SP-09-R2 (ALT-002): Sonda TCP/IP passiva com SO divergente gera alerta sem bloquear (R-NX-03)
+        let probe_res = evaluate_passive_tcpip_probe("net-c", "Windows", "Linux", 64, 1460);
+        assert!(probe_res.os_mismatch);
+        assert!(
+            !probe_res.blocks_execution,
+            "R-NX-03: sonda TCP/IP divergente gera alerta sem bloquear"
+        );
+        assert!(probe_res.alert_message.is_some());
+
+        // 5. SP-09-R2 (ALT-002): Coerência de latência (R-NX-04), país do operador (D-11) e nota do proxy (R-NX-08)
+        assert_eq!(
+            evaluate_proxy_latency_and_country("BR", "US", 30, 80, 180),
+            Err(ProxyAllocationError::CountryMismatch {
+                operator_country: "BR".to_string(),
+                proxy_country: "US".to_string(),
+            })
+        );
+        assert_eq!(
+            evaluate_proxy_latency_and_country("BR", "BR", 210, 80, 180),
+            Err(ProxyAllocationError::LatencyAboveRejectThreshold {
+                observed_rtt_ms: 210,
+                reject_ms: 180,
+            })
+        );
+        assert_eq!(
+            evaluate_proxy_latency_and_country("BR", "BR", 110, 80, 180),
+            Ok(ProxyAllocationVerdict::ApprovedWithLatencyAlert {
+                observed_rtt_ms: 110,
+                alert_ms: 80,
+            })
+        );
+        let score = compute_proxy_group_score(true, 110, 80, 180, false);
+        assert_eq!(score, 60.0);
+
+        // 6. SP-09-R2 (ALT-002): Navegação para YouTube Studio de outro canal gera cross_channel e move para Cooling (R-ACC-02, R-LIF-04)
+        assert!(detector
+            .observe_studio_navigation(
+                profile_id,
+                "UC_CHANNEL_ALPHA",
+                "https://studio.youtube.com/channel/UC_CHANNEL_ALPHA/videos"
+            )
+            .is_none());
+
+        let cross_inc = detector
+            .observe_studio_navigation(
+                profile_id,
+                "UC_CHANNEL_ALPHA",
+                "https://studio.youtube.com/channel/UC_CHANNEL_BETA/analytics",
+            )
+            .expect("R-ACC-02: acesso a Studio alheio deve gerar incidente cross_channel");
+        assert_eq!(cross_inc.trigger, "cross_channel");
+        assert_eq!(cross_inc.target_phase, "resfriando");
+        assert_eq!(
+            detector.profile_containment_status(profile_id),
+            ProfileContainmentStatus::Cooling
+        );
     }
 }

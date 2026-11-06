@@ -3,6 +3,7 @@ pub mod auth;
 pub mod builds;
 pub mod canary;
 pub mod idempotency;
+pub mod network;
 pub mod rbac;
 pub mod routes;
 pub mod scheduler;
