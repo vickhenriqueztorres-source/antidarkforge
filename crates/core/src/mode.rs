@@ -90,7 +90,36 @@ pub struct DeploymentAutomationSection {
     pub low_risk_surfaces: Vec<String>,
 }
 
-/// Bloco `deployment` da ALT-002 (§4).
+/// Caminho de identidade do navegador (ALT-003 D-19 / R-PAR-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserIdentityPath {
+    #[serde(rename = "fork_a")]
+    ForkA,
+    #[serde(rename = "third_party_b")]
+    ThirdPartyB,
+}
+
+/// Seção `browser_identity` de `deployment.yaml` (ALT-003 §4 / D-19, D-20, R-PAR-05..07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentBrowserIdentitySection {
+    pub path: BrowserIdentityPath,
+    pub allow_autonomous_path_switch: bool,
+    pub forbid_synthetic_x_client_data: bool,
+    pub require_green_parity_for_real_profiles: bool,
+}
+
+impl Default for DeploymentBrowserIdentitySection {
+    fn default() -> Self {
+        Self {
+            path: BrowserIdentityPath::ForkA,
+            allow_autonomous_path_switch: false,
+            forbid_synthetic_x_client_data: true,
+            require_green_parity_for_real_profiles: true,
+        }
+    }
+}
+
+/// Bloco `deployment` da ALT-002 / ALT-003 (§4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alt002DeploymentSpec {
     pub operator_country: String,
@@ -99,6 +128,7 @@ pub struct Alt002DeploymentSpec {
     pub media: Option<DeploymentMediaSection>,
     pub lifecycle: Option<DeploymentLifecycleSection>,
     pub automation: Option<DeploymentAutomationSection>,
+    pub browser_identity: Option<DeploymentBrowserIdentitySection>,
 }
 
 /// Documento completo de `config/deployment.yaml`.
@@ -137,6 +167,15 @@ pub enum ModeError {
 
     #[error("No modo Direct, é proibido afirmar redução de correlação de rede entre perfis (R-MODE-05)")]
     FalseNetworkDecorrelationClaim,
+
+    #[error("D-19 / R-PAR-05: troca autônoma para o Caminho B (produto de terceiro) é proibida; a decisão cabe exclusivamente ao operador")]
+    AutonomousSwitchToPathBForbidden,
+
+    #[error("D-20 / R-PAR-03: é proibido desativar a guarda contra X-Client-Data inventado")]
+    SyntheticXClientDataForbidden,
+
+    #[error("R-PAR-07: trava de paridade fechada — perfil real não pode abrir sem paridade verde da build ('{build_status}')")]
+    RealProfileBlockedByParityGate { build_status: String },
 }
 
 static BOOT_MODE: OnceLock<DeploymentMode> = OnceLock::new();
@@ -217,9 +256,56 @@ impl FullDeploymentFile {
                     });
                 }
             }
+
+            if let Some(ref bi) = spec.browser_identity {
+                if bi.allow_autonomous_path_switch {
+                    return Err(ModeError::AutonomousSwitchToPathBForbidden);
+                }
+                if !bi.forbid_synthetic_x_client_data {
+                    return Err(ModeError::SyntheticXClientDataForbidden);
+                }
+                if !bi.require_green_parity_for_real_profiles {
+                    return Err(ModeError::RealProfileBlockedByParityGate {
+                        build_status: "require_green_parity_for_real_profiles=false".to_string(),
+                    });
+                }
+            }
         }
 
         Ok(parsed)
+    }
+
+    /// Valida se a troca de caminho de identidade do navegador foi solicitada autonomamente ou pelo operador (D-19 / R-PAR-05).
+    pub fn validate_identity_path_transition(
+        target: BrowserIdentityPath,
+        is_autonomous_agent: bool,
+        operator_approved_by: Option<&str>,
+    ) -> Result<BrowserIdentityPath, ModeError> {
+        if target == BrowserIdentityPath::ThirdPartyB {
+            if is_autonomous_agent {
+                return Err(ModeError::AutonomousSwitchToPathBForbidden);
+            }
+            match operator_approved_by {
+                Some(op) if !op.trim().is_empty() => Ok(BrowserIdentityPath::ThirdPartyB),
+                _ => Err(ModeError::AutonomousSwitchToPathBForbidden),
+            }
+        } else {
+            Ok(BrowserIdentityPath::ForkA)
+        }
+    }
+
+    /// Trava fail-closed de paridade da build (R-PAR-06, R-PAR-07):
+    /// Nenhum perfil real (`is_synthetic == false`) abre sem paridade verde (`parity_status == "green"`).
+    pub fn enforce_real_profile_parity_gate(
+        is_synthetic: bool,
+        build_parity_status: &str,
+    ) -> Result<(), ModeError> {
+        if !is_synthetic && build_parity_status != "green" {
+            return Err(ModeError::RealProfileBlockedByParityGate {
+                build_status: build_parity_status.to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub fn from_config_file(path: &Path) -> Result<Self, ModeError> {
@@ -401,5 +487,70 @@ deployment:
         assert!(DeploymentMode::Direct
             .validate_network_correlation_claim(false)
             .is_ok());
+    }
+
+    #[test]
+    fn test_sp01_r3_alt003_browser_identity_d19_d20_and_r_par_07_parity_gate() {
+        // 1. D-19: Caminho A (fork_a) é padrão; troca autônoma para Caminho B é recusada
+        assert_eq!(
+            FullDeploymentFile::validate_identity_path_transition(
+                BrowserIdentityPath::ThirdPartyB,
+                true,
+                Some("agent")
+            ),
+            Err(ModeError::AutonomousSwitchToPathBForbidden)
+        );
+        assert_eq!(
+            FullDeploymentFile::validate_identity_path_transition(
+                BrowserIdentityPath::ThirdPartyB,
+                false,
+                None
+            ),
+            Err(ModeError::AutonomousSwitchToPathBForbidden)
+        );
+        assert_eq!(
+            FullDeploymentFile::validate_identity_path_transition(
+                BrowserIdentityPath::ThirdPartyB,
+                false,
+                Some("operator-admin")
+            ),
+            Ok(BrowserIdentityPath::ThirdPartyB)
+        );
+
+        // 2. R-PAR-07: Perfil real nunca abre sem paridade verde; perfil sintético abre para diagnóstico
+        assert_eq!(
+            FullDeploymentFile::enforce_real_profile_parity_gate(false, "red"),
+            Err(ModeError::RealProfileBlockedByParityGate {
+                build_status: "red".to_string()
+            })
+        );
+        assert_eq!(
+            FullDeploymentFile::enforce_real_profile_parity_gate(false, "pending"),
+            Err(ModeError::RealProfileBlockedByParityGate {
+                build_status: "pending".to_string()
+            })
+        );
+        assert!(FullDeploymentFile::enforce_real_profile_parity_gate(true, "red").is_ok());
+        assert!(FullDeploymentFile::enforce_real_profile_parity_gate(false, "green").is_ok());
+
+        // 3. D-20: Desativar forbid_synthetic_x_client_data em deployment.yaml é recusado
+        let invalid_yaml = r#"
+mode: direct
+deployment:
+  operator_country: "BR"
+  hosts:
+    - id: host-01
+  network:
+    groups: []
+  browser_identity:
+    path: fork_a
+    allow_autonomous_path_switch: false
+    forbid_synthetic_x_client_data: false
+    require_green_parity_for_real_profiles: true
+"#;
+        assert_eq!(
+            FullDeploymentFile::parse_and_validate(invalid_yaml, "deployment.yaml"),
+            Err(ModeError::SyntheticXClientDataForbidden)
+        );
     }
 }

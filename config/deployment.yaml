@@ -43,3 +43,8 @@ deployment:
   automation:
     real_profiles_default: "off"
     low_risk_surfaces: []
+  browser_identity:
+    path: fork_a
+    allow_autonomous_path_switch: false
+    forbid_synthetic_x_client_data: true
+    require_green_parity_for_real_profiles: true

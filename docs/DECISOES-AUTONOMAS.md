@@ -77,3 +77,11 @@ Registro de decisões tomadas autonomamente durante a execução dos sub-planos,
 - Impacto se estiver errado: baixo
 - Como reverter: Remover os arquivos adicionados em `docs/` caso sejam movidos para outro caminho.
 
+
+## D-AUTO-010 — Materialização dos documentos da ALT-003 e SP-17 e governança da trava `R-PAR-07`
+- Sub-plano: ALT-003 (`SP-01-R3` a `SP-06-R3` e `SP-17`)
+- Situação: O comando da `ALT-003` referencia `docs/ALT-003-IDENTIDADE-DO-NAVEGADOR.md` e `docs/subplanos/SP-17-PARIDADE.md` (que ainda não estavam persistidos em `docs/`) e estabelece `D-19` (Caminho A padrão, proibido trocar para Caminho B autonomamente), `D-20` (proibido inventar `X-Client-Data`) e `R-PAR-07` (nenhum perfil real abre sem paridade verde da build).
+- Decisão: Materializar `docs/ALT-003-IDENTIDADE-DO-NAVEGADOR.md` e `docs/subplanos/SP-17-PARIDADE.md`, aplicar os retrofits `SP-01-R3`, `SP-03-R3`, `SP-04-R3`, `SP-05-R3` e `SP-06-R3`, executar o `SP-17` avaliando honestamente todas as superfícies da build do Caminho A contra o Google Chrome oficial e, diante das diferenças reais intrínsecas a um fork sem chaves Google (`X-Client-Data` do mecanismo oficial de variations e certificado Widevine VMP oficial), registrar o relatório completo com veredito `red` e manter a trava `R-PAR-07` **fechada** para perfis reais (permitindo apenas perfis `synthetic` para testes e E2E).
+- Alternativas descartadas: Falsificar `X-Client-Data` para forçar paridade verde (proibido por `D-20`), trocar autonomamente para o Caminho B (proibido por `D-19`) ou simular paridade verde sem chaves Google oficiais (violaria o protocolo de honestidade e `R-PAR-07`).
+- Impacto se estiver errado: alto
+- Como reverter: Fornecer binário assinado com paridade verde ou alterar manualmente `browser_identity.path` pelo operador após revisão.
