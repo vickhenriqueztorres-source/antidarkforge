@@ -1,0 +1,23 @@
+{
+  "cohort_key": "win11-rx7600-br",
+  "host_id": "host-03",
+  "os_template": "Windows 11 Pro 23H2 (10.0.22631)",
+  "gpu_renderer": "ANGLE (AMD, AMD Radeon RX 7600 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "driver_version": "31.0.24033.1003",
+  "fonts_profile": "win11-ptbr-standard",
+  "required_fonts": [
+    "Arial",
+    "Calibri",
+    "Cambria",
+    "Consolas",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Verdana"
+  ],
+  "timezone": "America/Sao_Paulo",
+  "locale": "pt-BR",
+  "display_scale": 1.0,
+  "build_channel": "stable-N",
+  "max_profiles": 5
+}

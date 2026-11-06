@@ -106,8 +106,45 @@ pub struct ProfileCohortAssignment {
     pub host_id: String,
 }
 
+/// Política de isolamento físico de hardware entre grupos de rede (SP-18 / R-HW-04..06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareIsolationPolicy {
+    /// Permite que mais de um grupo de rede opere no mesmo host físico, mas marca
+    /// `hardware_shared_with_other_group = true` e emite alerta explícito de correlação.
+    WarnOnSharedHost,
+    /// Exige isolamento físico estrito 1:1 (cada grupo de rede em um host físico distinto);
+    /// bloqueia fail-closed qualquer compartilhamento de `host_id` entre grupos.
+    RequireZeroHardwareShareAcrossGroups,
+}
+
+/// Vínculo entre um grupo de rede (`net-a`, `net-b`, `net-c`), seu cohort e o host físico (SP-18 / R-HW-03..05).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkGroupHostBinding {
+    pub group_id: String,
+    pub cohort_key: String,
+    pub host_id: String,
+    pub max_channels: usize,
+}
+
+/// Relatório auditável de isolamento de hardware por grupo de rede (SP-18 / R-HW-04).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupHardwareIsolationReport {
+    pub group_id: String,
+    pub cohort_key: String,
+    pub host_id: String,
+    /// `true` quando outro grupo de rede compartilha o mesmo `host_id` físico.
+    pub hardware_shared_with_other_group: bool,
+    /// Alias semântico para auditoria de superfície (`hardware_shared` entre grupos).
+    pub hardware_shared_across_groups: bool,
+    /// Mapa `peer_group_id -> bool` indicando se há compartilhamento de host físico com cada outro grupo.
+    pub shared_by_peer_group: HashMap<String, bool>,
+    /// Alertas explícitos gerados quando `WarnOnSharedHost` detecta compartilhamento de máquina física.
+    pub warnings: Vec<String>,
+}
+
 /// Erros de carregamento e validação de cohort e orçamento de integridade.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CohortError {
     #[error("definição de cohort '{cohort_key}' não encontrada em {path}: cohort sem cohorts/*.json não é permitido")]
     DefinitionFileMissing { cohort_key: String, path: String },
@@ -122,6 +159,21 @@ pub enum CohortError {
     ProfileHostMigrationForbidden {
         from_host_id: String,
         to_host_id: String,
+    },
+
+    #[error("SP-18 / R-HW-04 / R-FP-02: compartilhamento de hardware proibido entre os grupos '{group_a}' e '{group_b}' no mesmo host físico '{shared_host_id}'")]
+    HardwareSharingAcrossGroupsForbidden {
+        group_a: String,
+        group_b: String,
+        shared_host_id: String,
+    },
+
+    #[error("SP-18 / R-HW-03: grupo '{group_id}' declara host '{group_host_id}', mas o cohort '{cohort_key}' pertence ao host '{cohort_host_id}'")]
+    CohortHostMismatchWithGroup {
+        group_id: String,
+        group_host_id: String,
+        cohort_key: String,
+        cohort_host_id: String,
     },
 
     #[error("erro ao ler Apêndice B da arquitetura em {path}: {reason}")]
@@ -163,6 +215,94 @@ pub fn evaluate_hardware_shared_by_host(
         );
     }
     reports
+}
+
+/// Avalia o isolamento físico de hardware entre grupos de rede (`net-a`, `net-b`, `net-c`)
+/// segundo a política `HardwareIsolationPolicy` (SP-18 / R-HW-04..06 / R-FP-02).
+pub fn evaluate_network_group_hardware_isolation(
+    bindings: &[NetworkGroupHostBinding],
+    policy: HardwareIsolationPolicy,
+) -> Result<HashMap<String, GroupHardwareIsolationReport>, CohortError> {
+    if policy == HardwareIsolationPolicy::RequireZeroHardwareShareAcrossGroups {
+        for (idx, a) in bindings.iter().enumerate() {
+            for b in bindings.iter().skip(idx + 1) {
+                if a.group_id != b.group_id && a.host_id == b.host_id {
+                    return Err(CohortError::HardwareSharingAcrossGroupsForbidden {
+                        group_a: a.group_id.clone(),
+                        group_b: b.group_id.clone(),
+                        shared_host_id: a.host_id.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut reports = HashMap::new();
+    for g in bindings {
+        let mut peer_map = HashMap::new();
+        let mut shared_with_other = false;
+        let mut warnings = Vec::new();
+
+        for other in bindings {
+            if other.group_id == g.group_id {
+                continue;
+            }
+            let same_host = g.host_id == other.host_id;
+            if same_host {
+                shared_with_other = true;
+                warnings.push(format!(
+                    "WARN [SP-18 / R-HW-04]: grupo '{}' compartilha host físico '{}' com o grupo '{}' (hardware_shared=true)",
+                    g.group_id, g.host_id, other.group_id
+                ));
+            }
+            peer_map.insert(other.group_id.clone(), same_host);
+        }
+
+        reports.insert(
+            g.group_id.clone(),
+            GroupHardwareIsolationReport {
+                group_id: g.group_id.clone(),
+                cohort_key: g.cohort_key.clone(),
+                host_id: g.host_id.clone(),
+                hardware_shared_with_other_group: shared_with_other,
+                hardware_shared_across_groups: shared_with_other,
+                shared_by_peer_group: peer_map,
+                warnings,
+            },
+        );
+    }
+
+    Ok(reports)
+}
+
+/// Valida que cada grupo de rede aponta para um cohort existente cujo `host_id` coincide com o
+/// host físico do grupo em `deployment.yaml`, aplicando em seguida a política Multi-Host (SP-18).
+pub fn validate_deployment_multi_host_isolation(
+    cohorts_dir: &Path,
+    bindings: &[NetworkGroupHostBinding],
+    policy: HardwareIsolationPolicy,
+) -> Result<HashMap<String, GroupHardwareIsolationReport>, CohortError> {
+    for b in bindings {
+        let def = load_cohort_definition(cohorts_dir, &b.cohort_key)?;
+        if def.host_id != b.host_id {
+            return Err(CohortError::CohortHostMismatchWithGroup {
+                group_id: b.group_id.clone(),
+                group_host_id: b.host_id.clone(),
+                cohort_key: b.cohort_key.clone(),
+                cohort_host_id: def.host_id,
+            });
+        }
+    }
+    evaluate_network_group_hardware_isolation(bindings, policy)
+}
+
+/// Alias normativo de `validate_deployment_multi_host_isolation` (SP-18 §2).
+pub fn validate_multi_host_group_allocation(
+    cohorts_dir: &Path,
+    bindings: &[NetworkGroupHostBinding],
+    policy: HardwareIsolationPolicy,
+) -> Result<HashMap<String, GroupHardwareIsolationReport>, CohortError> {
+    validate_deployment_multi_host_isolation(cohorts_dir, bindings, policy)
 }
 
 /// Valida a política de imutabilidade de hardware por perfil (D-17, R-HW-01, R-HW-02).
@@ -573,6 +713,282 @@ mod tests {
                 required_event: "hardware_changed".to_string(),
                 target_phase: "resfriando".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn test_sp18_functional_three_hosts_three_br_cohorts_zero_hardware_sharing() {
+        let root = repo_root();
+        let deploy_path = root.join("config").join("deployment.yaml");
+        let cohorts_dir = root.join("cohorts");
+
+        let full_cfg = FullDeploymentFile::from_config_file(&deploy_path)
+            .expect("config/deployment.yaml deve carregar");
+        let spec = full_cfg.deployment.expect("bloco deployment deve existir");
+
+        let host_ids: Vec<&str> = spec.hosts.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(host_ids, vec!["host-01", "host-02", "host-03"]);
+        assert_eq!(spec.network.groups.len(), 3);
+
+        // Verifica que cada cohort BR carrega e valida seu inventário físico distinto
+        let cohort_for_group = |group_id: &str| -> &'static str {
+            match group_id {
+                "net-a" => "win11-rtx3060-br",
+                "net-b" => "win11-rtx4060-br",
+                "net-c" => "win11-rx7600-br",
+                other => panic!("grupo inesperado: {other}"),
+            }
+        };
+
+        let mut bindings = Vec::new();
+        let mut gpus_seen = HashSet::new();
+
+        for grp in &spec.network.groups {
+            let cohort_key = cohort_for_group(&grp.id);
+            let def = load_cohort_definition(&cohorts_dir, cohort_key)
+                .expect("definição de cohort BR deve existir");
+            assert_eq!(def.host_id, grp.host);
+            assert_eq!(def.timezone, "America/Sao_Paulo");
+            assert_eq!(def.locale, "pt-BR");
+            assert!(
+                gpus_seen.insert(def.gpu_renderer.clone()),
+                "cada host BR deve ter uma GPU física distinta"
+            );
+
+            let obs = HostObservedInventory {
+                os_template: def.os_template.clone(),
+                gpu_renderer: def.gpu_renderer.clone(),
+                driver_version: def.driver_version.clone(),
+                fonts_profile: def.fonts_profile.clone(),
+                installed_fonts: def.required_fonts.clone(),
+                timezone: def.timezone.clone(),
+                locale: def.locale.clone(),
+                display_scale: def.display_scale,
+            };
+            let inv_report = validate_cohort_inventory(&def, &obs);
+            assert_eq!(inv_report.status, CohortStatus::Active);
+
+            bindings.push(NetworkGroupHostBinding {
+                group_id: grp.id.clone(),
+                cohort_key: cohort_key.to_string(),
+                host_id: grp.host.clone(),
+                max_channels: def.max_profiles as usize,
+            });
+        }
+
+        let report_map = validate_deployment_multi_host_isolation(
+            &cohorts_dir,
+            &bindings,
+            HardwareIsolationPolicy::RequireZeroHardwareShareAcrossGroups,
+        )
+        .expect("topologia de 3 hosts dedicados deve passar com zero hardware sharing");
+
+        for group_id in ["net-a", "net-b", "net-c"] {
+            let rep = &report_map[group_id];
+            assert!(!rep.hardware_shared_with_other_group);
+            assert!(!rep.hardware_shared_across_groups);
+            assert!(rep.warnings.is_empty());
+            for shared in rep.shared_by_peer_group.values() {
+                assert!(!*shared);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sp18_security_policy_enforces_zero_hardware_sharing_and_warns_on_single_host() {
+        let cohorts_dir = repo_root().join("cohorts");
+
+        let shared_bindings = vec![
+            NetworkGroupHostBinding {
+                group_id: "net-a".to_string(),
+                cohort_key: "win11-rtx3060-br".to_string(),
+                host_id: "host-01".to_string(),
+                max_channels: 5,
+            },
+            NetworkGroupHostBinding {
+                group_id: "net-b".to_string(),
+                cohort_key: "win11-rtx3060-br".to_string(),
+                host_id: "host-01".to_string(),
+                max_channels: 5,
+            },
+            NetworkGroupHostBinding {
+                group_id: "net-c".to_string(),
+                cohort_key: "win11-rx7600-br".to_string(),
+                host_id: "host-03".to_string(),
+                max_channels: 5,
+            },
+        ];
+
+        // 1. RequireZeroHardwareShareAcrossGroups bloqueia compartilhamento fail-closed
+        let forbidden = validate_deployment_multi_host_isolation(
+            &cohorts_dir,
+            &shared_bindings,
+            HardwareIsolationPolicy::RequireZeroHardwareShareAcrossGroups,
+        );
+        assert_eq!(
+            forbidden,
+            Err(CohortError::HardwareSharingAcrossGroupsForbidden {
+                group_a: "net-a".to_string(),
+                group_b: "net-b".to_string(),
+                shared_host_id: "host-01".to_string(),
+            })
+        );
+
+        // 2. WarnOnSharedHost permite mas marca hardware_shared_with_other_group = true e emite warning
+        let warned = validate_deployment_multi_host_isolation(
+            &cohorts_dir,
+            &shared_bindings,
+            HardwareIsolationPolicy::WarnOnSharedHost,
+        )
+        .expect("WarnOnSharedHost deve retornar relatório com alerta");
+
+        assert!(warned["net-a"].hardware_shared_with_other_group);
+        assert!(warned["net-a"].shared_by_peer_group["net-b"]);
+        assert!(!warned["net-a"].shared_by_peer_group["net-c"]);
+        assert!(!warned["net-a"].warnings.is_empty());
+
+        assert!(warned["net-b"].hardware_shared_with_other_group);
+        assert!(!warned["net-b"].warnings.is_empty());
+
+        assert!(!warned["net-c"].hardware_shared_with_other_group);
+        assert!(warned["net-c"].warnings.is_empty());
+
+        // 3. Mismatch entre host do grupo e host do cohort é bloqueado
+        let mismatched = vec![NetworkGroupHostBinding {
+            group_id: "net-b".to_string(),
+            cohort_key: "win11-rtx3060-br".to_string(),
+            host_id: "host-02".to_string(),
+            max_channels: 5,
+        }];
+        assert_eq!(
+            validate_deployment_multi_host_isolation(
+                &cohorts_dir,
+                &mismatched,
+                HardwareIsolationPolicy::RequireZeroHardwareShareAcrossGroups,
+            ),
+            Err(CohortError::CohortHostMismatchWithGroup {
+                group_id: "net-b".to_string(),
+                group_host_id: "host-02".to_string(),
+                cohort_key: "win11-rtx3060-br".to_string(),
+                cohort_host_id: "host-01".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_sp18_stress_30_concurrent_profiles_across_16_threads_and_3_hosts() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let cohorts_dir = Arc::new(repo_root().join("cohorts"));
+        let bindings = Arc::new(vec![
+            NetworkGroupHostBinding {
+                group_id: "net-a".to_string(),
+                cohort_key: "win11-rtx3060-br".to_string(),
+                host_id: "host-01".to_string(),
+                max_channels: 10,
+            },
+            NetworkGroupHostBinding {
+                group_id: "net-b".to_string(),
+                cohort_key: "win11-rtx4060-br".to_string(),
+                host_id: "host-02".to_string(),
+                max_channels: 10,
+            },
+            NetworkGroupHostBinding {
+                group_id: "net-c".to_string(),
+                cohort_key: "win11-rx7600-br".to_string(),
+                host_id: "host-03".to_string(),
+                max_channels: 10,
+            },
+        ]);
+
+        let mut handles = Vec::new();
+        for tid in 0..16usize {
+            let dir = Arc::clone(&cohorts_dir);
+            let b = Arc::clone(&bindings);
+            handles.push(thread::spawn(move || {
+                for slot in 0..30usize {
+                    let target = &b[(tid + slot) % b.len()];
+                    let profile_id = Uuid::new_v4();
+                    let cohort_id = Uuid::new_v4();
+                    let assigned =
+                        assign_profile_to_cohort(&dir, profile_id, &[cohort_id], &target.cohort_key)
+                            .expect("atribuição concorrente deve ter sucesso");
+                    assert_eq!(assigned.host_id, target.host_id);
+
+                    let decision =
+                        validate_profile_host_assignment(Some(&assigned.host_id), &target.host_id, false)
+                            .expect("permanência no mesmo host permitida");
+                    assert_eq!(
+                        decision,
+                        HostMigrationDecision::AllowedSameHost {
+                            host_id: target.host_id.clone()
+                        }
+                    );
+                }
+
+                let rep = validate_deployment_multi_host_isolation(
+                    &dir,
+                    &b,
+                    HardwareIsolationPolicy::RequireZeroHardwareShareAcrossGroups,
+                )
+                .expect("isolamento multi-host concorrente deve ser determinístico");
+                assert!(!rep["net-a"].hardware_shared_with_other_group);
+                assert!(!rep["net-b"].hardware_shared_with_other_group);
+                assert!(!rep["net-c"].hardware_shared_with_other_group);
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread de estresse SP-18 não deve entrar em pânico");
+        }
+    }
+
+    #[test]
+    fn test_sp18_chaos_host02_outage_blocks_silent_fallback_to_host01() {
+        // Simula queda do host-02 e tentativa de realocar silenciosamente canais de net-b para host-01
+        let silent_migration = validate_profile_host_assignment(Some("host-02"), "host-01", false);
+        assert_eq!(
+            silent_migration,
+            Err(CohortError::ProfileHostMigrationForbidden {
+                from_host_id: "host-02".to_string(),
+                to_host_id: "host-01".to_string(),
+            })
+        );
+
+        // Tentativa de apontar net-b para host-01 onde net-a já opera falha fechado
+        let fallback_bindings = vec![
+            NetworkGroupHostBinding {
+                group_id: "net-a".to_string(),
+                cohort_key: "win11-rtx3060-br".to_string(),
+                host_id: "host-01".to_string(),
+                max_channels: 5,
+            },
+            NetworkGroupHostBinding {
+                group_id: "net-b".to_string(),
+                cohort_key: "win11-rtx3060-br".to_string(),
+                host_id: "host-01".to_string(),
+                max_channels: 5,
+            },
+            NetworkGroupHostBinding {
+                group_id: "net-c".to_string(),
+                cohort_key: "win11-rx7600-br".to_string(),
+                host_id: "host-03".to_string(),
+                max_channels: 5,
+            },
+        ];
+
+        let fallback_res = evaluate_network_group_hardware_isolation(
+            &fallback_bindings,
+            HardwareIsolationPolicy::RequireZeroHardwareShareAcrossGroups,
+        );
+        assert_eq!(
+            fallback_res,
+            Err(CohortError::HardwareSharingAcrossGroupsForbidden {
+                group_a: "net-a".to_string(),
+                group_b: "net-b".to_string(),
+                shared_host_id: "host-01".to_string(),
+            })
         );
     }
 }

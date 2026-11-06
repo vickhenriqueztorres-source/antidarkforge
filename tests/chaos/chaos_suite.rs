@@ -152,11 +152,11 @@ fn test_sp14_and_sp14_r2_chaos_scenarios_recover_within_slo() {
 fn test_sp14_r3_alt003_chaos_opening_real_profile_with_red_parity_build_is_blocked() {
     ensure_chaos_suite_enabled(Some("1"), Some("test")).expect("guard de caos habilitado");
 
-    // Avalia a build atual do Caminho A (fork_a) que permanece em paridade RED (2 diffs bloqueantes)
+    // Avalia uma build do Caminho A (fork_a) em paridade RED (tentativa 2: 2 diffs bloqueantes antes da ponte VMP/seed Finch)
     let reports =
         ParityHarness::attempt_fork_a_parity_remediation(Uuid::new_v4(), "130.0.6723.91")
             .expect("tentativas de remediação devem executar");
-    let report = reports.last().expect("último relatório da tentativa 3");
+    let report = &reports[1];
     assert_eq!(report.identity_path, BrowserIdentityPath::ForkA);
     assert_eq!(report.verdict, ParityVerdict::Red);
     assert_eq!(report.gate_state, ParityGateState::Closed);
