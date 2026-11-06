@@ -22,8 +22,8 @@
 | SP-01-R3 | concluído | `107367b` | `cargo test -p core --lib` (18 passed), `cargo clippy -p core --tests -- -D warnings` (OK) | Retrofit ALT-003: `browser_identity` (`path: fork_a`, `D-19` bloqueio de troca autônoma para B, `D-20` proibição de `X-Client-Data` sintético, trava `R-PAR-07`) |
 | SP-03-R3 | concluído | `de55448` | `sqlx migrate run` (OK), `cargo sqlx prepare` (OK), `cargo test -p core` (20 passed incl. `constraints.rs`), `cargo clippy -p core --tests -- -D warnings` (OK) | Retrofit ALT-003: migration `0005_alt003_browser_parity.sql` (`build_parity_reports`, `builds.parity_status`, trigger `trg_runs_enforce_build_parity_gate` `R-PAR-07`) |
 | SP-04-R3 | concluído | `a464fc3` | `cargo test -p control-plane` (9 passed), `cargo clippy -p control-plane --tests -- -D warnings` (OK) | Retrofit ALT-003: trava `R-PAR-07` no control plane, bloqueio de troca autônoma para Caminho B (`D-19`), proibição de `X-Client-Data` inventado (`D-20`) |
-| SP-05-R3 | em-andamento | — | — | Retrofit ALT-003: `BuildCatalog` com `parity_status` e `identity_path`, gate de integridade contra `X-Client-Data` forjado (`D-20`) |
-| SP-06-R3 | pendente | — | — | Retrofit ALT-003: validação em `fingerprint` proibindo injeção de `X-Client-Data` sintético ou hints falsificados (`D-20`, `R-PAR-03`) |
+| SP-05-R3 | concluído | `13983db` | `cargo test -p core --test integrity` (2 passed), `cargo test -p control-plane` (9 passed), `cargo clippy -p core -p control-plane --tests -- -D warnings` (OK) | Retrofit ALT-003: `BuildCatalog` com `parity_status` e `identity_path`, gate de integridade contra `X-Client-Data` forjado (`D-20`) |
+| SP-06-R3 | em-andamento | — | — | Retrofit ALT-003: validação em `fingerprint` proibindo injeção de `X-Client-Data` sintético ou hints falsificados (`D-20`, `R-PAR-03`) |
 | SP-09 | pendente | — | — | Inclui itens de `SP-09-R2` (ALT-002) |
 | SP-10 | pendente | — | — | Inclui itens de `SP-10-R2` (ALT-002: Persona, Fases 3.3, Monitor de desvio) |
 | SP-11 | pendente | — | — | Inclui itens de `SP-11-R2` (ALT-002) e `SP-11-R3` (ALT-003: trava de paridade visível) |

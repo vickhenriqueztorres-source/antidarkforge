@@ -283,4 +283,42 @@ mod tests {
             DriftError::ConstantSignalMutationForbidden { .. }
         ));
     }
+
+    #[test]
+    fn test_sp06_r3_alt003_rejects_synthetic_x_client_data_and_forged_client_hints() {
+        use crate::validate::{
+            validate_client_identity_headers, ClientIdentityHeadersObservation,
+        };
+
+        // 1. Observação limpa (sem X-Client-Data injetado e com versão idêntica ao binário real) -> aprovada
+        let clean_obs = ClientIdentityHeadersObservation {
+            binary_chromium_version: "130.0.6723.58".to_string(),
+            reported_full_version: "130.0.6723.58".to_string(),
+            injected_synthetic_x_client_data: None,
+            manual_client_hints_override: false,
+        };
+        assert!(validate_client_identity_headers(&clean_obs).is_ok());
+
+        // 2. D-20 / R-PAR-03: Injeção de X-Client-Data sintético é rejeitada
+        let forged_xcd = ClientIdentityHeadersObservation {
+            binary_chromium_version: "130.0.6723.58".to_string(),
+            reported_full_version: "130.0.6723.58".to_string(),
+            injected_synthetic_x_client_data: Some("CIi2yQEIpbbJAQ==".to_string()),
+            manual_client_hints_override: false,
+        };
+        let err_xcd = validate_client_identity_headers(&forged_xcd)
+            .expect_err("D-20: deve rejeitar X-Client-Data sintético");
+        assert!(err_xcd.iter().any(|v| v.rule_id == "D-20 / R-PAR-03"));
+
+        // 3. R-FP-17: Override manual de sec-ch-ua / divergência em relação ao binário real é rejeitado
+        let forged_ch = ClientIdentityHeadersObservation {
+            binary_chromium_version: "130.0.6723.58".to_string(),
+            reported_full_version: "131.0.0.0".to_string(),
+            injected_synthetic_x_client_data: None,
+            manual_client_hints_override: true,
+        };
+        let err_ch = validate_client_identity_headers(&forged_ch)
+            .expect_err("R-FP-17: deve rejeitar override manual de Client Hints");
+        assert!(err_ch.iter().any(|v| v.rule_id == "R-FP-17"));
+    }
 }

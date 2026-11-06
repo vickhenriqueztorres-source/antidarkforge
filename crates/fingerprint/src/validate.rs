@@ -221,3 +221,54 @@ pub fn validate_fingerprint_graph(
         violations,
     }
 }
+
+/// Observação dos cabeçalhos de identidade de cliente (`sec-ch-ua`, `User-Agent`, `X-Client-Data`)
+/// para validação explícita segundo `ALT-003` (`D-20`, `R-PAR-03`, `R-FP-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientIdentityHeadersObservation {
+    /// Versão exata do binário real compilado/instalado (ex.: `"130.0.6723.58"`).
+    pub binary_chromium_version: String,
+    /// Versão reportada em `sec-ch-ua-full-version` / `User-Agent`.
+    pub reported_full_version: String,
+    /// Valor de `X-Client-Data` caso alguém tente injetá-lo sinteticamente fora do mecanismo real de `variations` (`D-20`).
+    pub injected_synthetic_x_client_data: Option<String>,
+    /// Indica se houve tentativa de sobrescrever `sec-ch-ua` ou `User-Agent` fora do binário real.
+    pub manual_client_hints_override: bool,
+}
+
+/// Valida que nenhum perfil, patch ou middleware injeta `X-Client-Data` sintético (`D-20`, `R-PAR-03`)
+/// nem altera `sec-ch-ua` / `User-Agent` fora do binário real (`R-FP-17`).
+pub fn validate_client_identity_headers(
+    obs: &ClientIdentityHeadersObservation,
+) -> Result<(), Vec<CoherenceViolation>> {
+    let mut violations = Vec::new();
+
+    if let Some(ref forged_xcd) = obs.injected_synthetic_x_client_data {
+        violations.push(CoherenceViolation {
+            rule_id: "D-20 / R-PAR-03".to_string(),
+            signal_a: "X-Client-Data".to_string(),
+            signal_b: format!("injected={forged_xcd}"),
+            reason: "é proibido inventar, fixar ou injetar X-Client-Data sintético; deve vir de variations real ou ficar ausente".to_string(),
+        });
+    }
+
+    if obs.manual_client_hints_override
+        || obs.reported_full_version != obs.binary_chromium_version
+    {
+        violations.push(CoherenceViolation {
+            rule_id: "R-FP-17".to_string(),
+            signal_a: format!("binary_version={}", obs.binary_chromium_version),
+            signal_b: format!(
+                "reported_version={} (manual_override={})",
+                obs.reported_full_version, obs.manual_client_hints_override
+            ),
+            reason: "sec-ch-ua e User-Agent não podem ser alterados fora do binário real".to_string(),
+        });
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
