@@ -25,9 +25,9 @@
 | SP-05-R3 | concluído | `13983db` | `cargo test -p core --test integrity` (2 passed), `cargo test -p control-plane` (9 passed), `cargo clippy -p core -p control-plane --tests -- -D warnings` (OK) | Retrofit ALT-003: `BuildCatalog` com `parity_status` e `identity_path`, gate de integridade contra `X-Client-Data` forjado (`D-20`) |
 | SP-06-R3 | concluído | `7593d97` | `cargo test -p fingerprint` (6 passed incl. `fingerprint_regression`), `cargo clippy -p fingerprint --tests -- -D warnings` (OK) | Retrofit ALT-003: validação em `fingerprint` proibindo injeção de `X-Client-Data` sintético ou hints falsificados (`D-20`, `R-PAR-03`) |
 | SP-09 | concluído | `66706ad` | `cargo test -p network` (9 passed incl. `contract_network`), `cargo clippy -p network -p control-plane --tests -- -D warnings` (OK) | Inclui `SP-09-R2` (ALT-002): ETW c/ spool em disco, bypass + quarentena, 5x mediana e 200 conexões, sonda TCP/IP passiva, coerência de latência, `cross_channel` Studio e nota de proxy |
-| SP-10 | em-andamento | — | — | Inclui itens de `SP-10-R2` (ALT-002: Persona, Fases 3.3, Monitor de desvio) |
-| SP-11 | pendente | — | — | Inclui itens de `SP-11-R2` (ALT-002) e `SP-11-R3` (ALT-003: trava de paridade visível) |
-| SP-12 | pendente | — | — | Inclui itens de `SP-12-R2` (ALT-002) e `SP-12-R3` (ALT-003: relatório de paridade e estado da trava) |
+| SP-10 | concluído | `f2b2e71` | `cargo test -p core --lib` (20 passed), `cargo clippy -p core --tests -- -D warnings` (OK) | Inclui `SP-10-R2` (ALT-002): máquina de estados de sessão, timeline monotônica c/ `Instant`, simulação de 60 dias das fases 3.3, distância mínima de 5 personas e monitor de desvio |
+| SP-11 | concluído | `PENDING` | `pnpm --filter desktop build` (OK) | Inclui `SP-11-R2` (ALT-002: fase, persona, staging de mídia desabilitado em `novo`/`resfriando`, checklist da sessão) e `SP-11-R3` (ALT-003: trava `R-PAR-07` visível bloqueando perfis reais sem paridade verde) |
+| SP-12 | em-andamento | — | — | Inclui itens de `SP-12-R2` (ALT-002) e `SP-12-R3` (ALT-003: relatório de paridade e estado da trava) |
 | SP-14 | pendente | — | — | Inclui itens de `SP-14-R2` (ALT-002) e `SP-14-R3` (ALT-003: caos de trava de paridade fechada) |
 | SP-15 | pendente | — | — | Inclui itens de `SP-15-R2` (ALT-002) e `SP-15-R3` (ALT-003: gate de paridade no release train) |
 | SP-16 | pendente | — | — | Novo sub-plano ALT-002: Mídia (sanitizador, perfil de exportação, detecção de reuso) |

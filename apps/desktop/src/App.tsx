@@ -1,6 +1,10 @@
 import React from "react";
+import { DesktopRoutesView } from "./routes";
 
-// TODO(SP-11): implementar rotas de perfis, hosts e saúde no app desktop.
 export function App(): React.JSX.Element {
-  return <main />;
+  return (
+    <main>
+      <DesktopRoutesView />
+    </main>
+  );
 }
