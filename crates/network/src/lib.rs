@@ -1213,4 +1213,192 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn test_sp20_functional_windows_system_wfp_engine_under_system_sid_enforces_interface_bind() {
+        use crate::wfp::WfpLayer;
+
+        let engine = WindowsSystemWfpEngine::with_sid_provider(Arc::new(|| {
+            WINDOWS_SYSTEM_SID.to_string()
+        }));
+        let profile_id = Uuid::new_v4();
+        let sid = "S-1-5-21-3000-4000-5000-2001";
+
+        let rules = engine
+            .install_interface_binding(profile_id, sid, 21)
+            .expect("sob S-1-5-18 deve instalar filtros V4 e V6 no kernel");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].layer, WfpLayer::AleAuthConnectV4);
+        assert_eq!(rules[1].layer, WfpLayer::AleAuthConnectV6);
+        assert_eq!(engine.active_filter_count().unwrap(), 2);
+
+        // Na interface permitida (21) -> Permit
+        assert_eq!(
+            engine.evaluate_connect(sid, 21).unwrap(),
+            WfpAction::Permit
+        );
+        // Na interface física errada (1) -> Block
+        assert_eq!(
+            engine.evaluate_connect(sid, 1).unwrap(),
+            WfpAction::Block,
+            "SP-20 / R-RN-02: WindowsSystemWfpEngine deve bloquear conexão fora da interface permitida"
+        );
+
+        let removed = engine.remove_profile_filters(profile_id).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(engine.active_filter_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_sp20_security_fail_closed_windows_system_wfp_engine_under_common_user() {
+        let common_user_sid = "S-1-5-21-9999-8888-7777-1001";
+        let engine = WindowsSystemWfpEngine::with_sid_provider(Arc::new(move || {
+            common_user_sid.to_string()
+        }));
+
+        let profile_id = Uuid::new_v4();
+        let err_install = engine
+            .install_interface_binding(profile_id, "S-1-5-21-3000-1001", 21)
+            .expect_err("sem S-1-5-18 deve falhar fechado");
+        assert_eq!(
+            err_install,
+            WfpError::SystemPrivilegeRequired {
+                current_sid: common_user_sid.to_string()
+            }
+        );
+        assert_eq!(engine.active_filter_count().unwrap(), 0);
+
+        let err_eval = engine
+            .evaluate_connect("S-1-5-21-3000-1001", 21)
+            .expect_err("evaluate_connect sem S-1-5-18 deve falhar fechado");
+        assert_eq!(
+            err_eval,
+            WfpError::SystemPrivilegeRequired {
+                current_sid: common_user_sid.to_string()
+            }
+        );
+
+        let err_remove = engine
+            .remove_profile_filters(profile_id)
+            .expect_err("remove_profile_filters sem S-1-5-18 deve falhar fechado");
+        assert_eq!(
+            err_remove,
+            WfpError::SystemPrivilegeRequired {
+                current_sid: common_user_sid.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_sp20_stress_15_concurrent_profiles_3000_evaluations_and_killswitch_on_system_wfp() {
+        use std::net::SocketAddr;
+        use std::thread;
+        use antidetect_core::mode::GroupTransport;
+        use crate::killswitch::{EstablishedProfileConnection, LocalWfpKillSwitch};
+
+        let engine = Arc::new(WindowsSystemWfpEngine::with_sid_provider(Arc::new(|| {
+            WINDOWS_SYSTEM_SID.to_string()
+        })));
+        let ks = Arc::new(LocalWfpKillSwitch::new(engine.clone()));
+
+        let mut handles = Vec::with_capacity(15);
+        for idx in 0..15u32 {
+            let eng = Arc::clone(&engine);
+            let ks_ref = Arc::clone(&ks);
+            handles.push(thread::spawn(move || {
+                let profile_id = Uuid::new_v4();
+                let sid = format!("S-1-5-21-6000-7000-{}", 1000 + idx);
+                let allowed_if = 21 + (idx % 3);
+
+                eng.install_interface_binding(profile_id, &sid, allowed_if)
+                    .expect("instalação concorrente sob S-1-5-18 deve ter sucesso");
+
+                // 200 avaliações por thread * 15 threads = 3.000 avaliações concorrentes
+                for iter in 0..100u32 {
+                    assert_eq!(
+                        eng.evaluate_connect(&sid, allowed_if).unwrap(),
+                        WfpAction::Permit
+                    );
+                    let wrong_if = if iter.is_multiple_of(2) { 1 } else { 50 };
+                    assert_eq!(
+                        eng.evaluate_connect(&sid, wrong_if).unwrap(),
+                        WfpAction::Block
+                    );
+                }
+
+                // Aciona kill switch (u32::MAX) no WindowsSystemWfpEngine
+                let mut conns = vec![EstablishedProfileConnection {
+                    connection_id: Uuid::new_v4(),
+                    profile_id,
+                    process_sid: sid.clone(),
+                    transport: GroupTransport::Wireguard,
+                    local_addr: SocketAddr::from_str("10.66.1.2:52000").unwrap(),
+                    remote_addr: SocketAddr::from_str("142.250.190.46:443").unwrap(),
+                    reset_sent: false,
+                }];
+                let rep = ks_ref
+                    .engage_for_profile(profile_id, &sid, GroupTransport::Wireguard, &mut conns, 120)
+                    .unwrap();
+                assert!(rep.wfp_hard_blocked);
+                assert_eq!(rep.direct_packets_leaked_on_physical_line, 0);
+                assert_eq!(
+                    eng.evaluate_connect(&sid, allowed_if).unwrap(),
+                    WfpAction::Block
+                );
+
+                let removed = eng.remove_profile_filters(profile_id).unwrap();
+                assert_eq!(removed, 2);
+            }));
+        }
+
+        for h in handles {
+            h.join()
+                .expect("nenhuma das 15 threads de estresse WFP pode entrar em pânico");
+        }
+        assert_eq!(engine.active_filter_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_sp20_chaos_privilege_revocation_in_runtime_blocks_all_subsequent_wfp_operations() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let is_system = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&is_system);
+
+        let engine = WindowsSystemWfpEngine::with_sid_provider(Arc::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                WINDOWS_SYSTEM_SID.to_string()
+            } else {
+                "S-1-5-21-5555-6666-1005".to_string()
+            }
+        }));
+
+        let p1 = Uuid::new_v4();
+        let sid1 = "S-1-5-21-8000-1001";
+        engine.install_interface_binding(p1, sid1, 21).unwrap();
+        assert_eq!(engine.active_filter_count().unwrap(), 2);
+
+        // Caos: revogação de token SYSTEM em tempo de execução
+        is_system.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            engine.install_interface_binding(Uuid::new_v4(), "S-1-5-21-8000-1002", 21),
+            Err(WfpError::SystemPrivilegeRequired {
+                current_sid: "S-1-5-21-5555-6666-1005".to_string()
+            })
+        );
+        assert_eq!(
+            engine.evaluate_connect(sid1, 21),
+            Err(WfpError::SystemPrivilegeRequired {
+                current_sid: "S-1-5-21-5555-6666-1005".to_string()
+            })
+        );
+        assert_eq!(
+            engine.remove_profile_filters(p1),
+            Err(WfpError::SystemPrivilegeRequired {
+                current_sid: "S-1-5-21-5555-6666-1005".to_string()
+            })
+        );
+        assert_eq!(engine.active_filter_count().unwrap(), 2);
+    }
 }

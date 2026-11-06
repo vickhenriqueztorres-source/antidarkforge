@@ -1,6 +1,7 @@
 //! Serviço Agent local/remoto em modo PULL sem porta de entrada (SP-14 / SP-15 / R-SEC-08).
 
 pub mod pull;
+pub mod service;
 pub mod shutdown;
 
 use std::path::Path;

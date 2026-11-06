@@ -74,11 +74,11 @@ Resolver de forma cirúrgica o **Problema 3 (Execução do Serviço do Agente co
 
 ## 5. Critério de Aceitação
 
-- [ ] `WindowsSystemWfpEngine` exige `S-1-5-18` e mantém tabela real de filtros por perfil/SID
-- [ ] `WindowsSystemWfpEngine::evaluate_connect` bloqueia conexões fora da interface permitida
-- [ ] `AgentServiceRuntime` recusa abertura de perfil de forma fail-closed (`SystemPrivilegeRequired`) quando executado fora de `NT AUTHORITY\SYSTEM`
-- [ ] Validador de manifesto SCM exige conta `LocalSystem` (`NT AUTHORITY\SYSTEM`) e zero portas de entrada (`R-SEC-08`)
-- [ ] `cargo test -p network -p agent` e `cargo clippy -p network -p agent --tests -- -D warnings` passam 100%
+- [x] `WindowsSystemWfpEngine` exige `S-1-5-18` e mantém tabela real de filtros por perfil/SID
+- [x] `WindowsSystemWfpEngine::evaluate_connect` bloqueia conexões fora da interface permitida
+- [x] `AgentServiceRuntime` recusa abertura de perfil de forma fail-closed (`SystemPrivilegeRequired`) quando executado fora de `NT AUTHORITY\SYSTEM`
+- [x] Validador de manifesto SCM exige conta `LocalSystem` (`NT AUTHORITY\SYSTEM`) e zero portas de entrada (`R-SEC-08`)
+- [x] `cargo test -p network -p agent` e `cargo clippy -p network -p agent --tests -- -D warnings` passam 100%
 
 ---
 

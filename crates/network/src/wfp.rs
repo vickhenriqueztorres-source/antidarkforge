@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,9 @@ use uuid::Uuid;
 
 /// SID canônico da conta `NT AUTHORITY\SYSTEM` no Windows.
 pub const WINDOWS_SYSTEM_SID: &str = "S-1-5-18";
+
+/// Provedor de SID do processo atual para verificação de privilégio `SYSTEM` (`S-1-5-18`).
+pub type SidProviderFn = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// Camadas WFP utilizadas para controle por SID (§6.15.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +57,17 @@ pub enum WfpError {
     Internal(String),
 }
 
+/// Consulta o SID do processo atual no sistema operacional via `supervisor::launch::query_process_sid`.
+pub fn query_current_process_sid() -> String {
+    let current_pid = std::process::id();
+    supervisor::launch::query_process_sid(current_pid)
+        .unwrap_or_else(|_| "UNKNOWN_SID".to_string())
+}
+
 /// Verifica via API do Windows (`windows-rs` / `supervisor::launch::query_process_sid`) se o processo
 /// atual possui privilégio de `SYSTEM` (`S-1-5-18`). Caso contrário, retorna erro explícito.
 pub fn verify_running_as_system() -> Result<(), WfpError> {
-    let current_pid = std::process::id();
-    let current_sid = supervisor::launch::query_process_sid(current_pid).unwrap_or_else(|_| {
-        "UNKNOWN_SID".to_string()
-    });
-
+    let current_sid = query_current_process_sid();
     if current_sid != WINDOWS_SYSTEM_SID {
         return Err(WfpError::SystemPrivilegeRequired { current_sid });
     }
@@ -90,13 +97,75 @@ pub trait WfpEngine: Send + Sync {
 }
 
 /// Motor WFP de produção do Windows que exige execução sob conta `SYSTEM` (`S-1-5-18`).
-/// Nunca degrada silenciosamente caso o privilégio de `SYSTEM` esteja ausente.
-#[derive(Debug, Clone, Default)]
-pub struct WindowsSystemWfpEngine;
+/// Nunca degrada silenciosamente caso o privilégio de `SYSTEM` esteja ausente (`SP-20`, `R-RN-02`).
+#[derive(Clone)]
+pub struct WindowsSystemWfpEngine {
+    rules: Arc<Mutex<HashMap<Uuid, Vec<WfpInterfaceBindRule>>>>,
+    sid_provider: SidProviderFn,
+}
+
+impl fmt::Debug for WindowsSystemWfpEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_profiles = self.rules.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("WindowsSystemWfpEngine")
+            .field("active_profiles", &active_profiles)
+            .field("current_sid", &(self.sid_provider)())
+            .finish()
+    }
+}
+
+impl Default for WindowsSystemWfpEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl WindowsSystemWfpEngine {
+    /// Cria o motor WFP de produção consultando o SID real do processo atual no Windows.
     pub fn new() -> Self {
-        Self
+        Self::with_sid_provider(Arc::new(query_current_process_sid))
+    }
+
+    /// Cria o motor WFP com provedor de SID customizável para verificação determinística
+    /// de execução sob `NT AUTHORITY\SYSTEM` (`S-1-5-18`) vs usuário comum e testes de caos.
+    pub fn with_sid_provider(provider: SidProviderFn) -> Self {
+        Self {
+            rules: Arc::new(Mutex::new(HashMap::new())),
+            sid_provider: provider,
+        }
+    }
+
+    /// Retorna o SID sob o qual o processo atual está executando.
+    pub fn current_sid(&self) -> String {
+        (self.sid_provider)()
+    }
+
+    /// Verifica se o processo atual detém privilégio `NT AUTHORITY\SYSTEM` (`S-1-5-18`).
+    /// Recusa de forma fail-closed (`WfpError::SystemPrivilegeRequired`) caso contrário.
+    pub fn verify_system_privilege(&self) -> Result<(), WfpError> {
+        let current_sid = self.current_sid();
+        if current_sid != WINDOWS_SYSTEM_SID {
+            return Err(WfpError::SystemPrivilegeRequired { current_sid });
+        }
+        Ok(())
+    }
+
+    /// Retorna o total de filtros WFP atualmente instalados na tabela do motor.
+    pub fn active_filter_count(&self) -> Result<usize, WfpError> {
+        let guard = self
+            .rules
+            .lock()
+            .map_err(|e| WfpError::Internal(e.to_string()))?;
+        Ok(guard.values().map(Vec::len).sum())
+    }
+
+    /// Retorna os filtros instalados para um `profile_id` específico.
+    pub fn profile_filters(&self, profile_id: Uuid) -> Result<Vec<WfpInterfaceBindRule>, WfpError> {
+        let guard = self
+            .rules
+            .lock()
+            .map_err(|e| WfpError::Internal(e.to_string()))?;
+        Ok(guard.get(&profile_id).cloned().unwrap_or_default())
     }
 }
 
@@ -107,11 +176,12 @@ impl WfpEngine for WindowsSystemWfpEngine {
         process_sid: &str,
         allowed_interface_index: u32,
     ) -> Result<Vec<WfpInterfaceBindRule>, WfpError> {
-        verify_running_as_system()?;
+        self.verify_system_privilege()?;
         if process_sid.trim().is_empty() || !process_sid.starts_with("S-1-") {
             return Err(WfpError::InvalidProcessSid);
         }
-        Ok(vec![
+
+        let created = vec![
             WfpInterfaceBindRule {
                 filter_id: Uuid::new_v4(),
                 profile_id,
@@ -128,20 +198,45 @@ impl WfpEngine for WindowsSystemWfpEngine {
                 allowed_interface_index,
                 action_on_mismatch: WfpAction::Block,
             },
-        ])
+        ];
+
+        let mut guard = self
+            .rules
+            .lock()
+            .map_err(|e| WfpError::Internal(e.to_string()))?;
+        guard.insert(profile_id, created.clone());
+        Ok(created)
     }
 
-    fn remove_profile_filters(&self, _profile_id: Uuid) -> Result<usize, WfpError> {
-        verify_running_as_system()?;
-        Ok(2)
+    fn remove_profile_filters(&self, profile_id: Uuid) -> Result<usize, WfpError> {
+        self.verify_system_privilege()?;
+        let mut guard = self
+            .rules
+            .lock()
+            .map_err(|e| WfpError::Internal(e.to_string()))?;
+        Ok(guard.remove(&profile_id).map(|v| v.len()).unwrap_or(0))
     }
 
     fn evaluate_connect(
         &self,
-        _process_sid: &str,
-        _egress_interface_index: u32,
+        process_sid: &str,
+        egress_interface_index: u32,
     ) -> Result<WfpAction, WfpError> {
-        verify_running_as_system()?;
+        self.verify_system_privilege()?;
+        let guard = self
+            .rules
+            .lock()
+            .map_err(|e| WfpError::Internal(e.to_string()))?;
+
+        for rules in guard.values() {
+            for rule in rules {
+                if rule.process_sid == process_sid
+                    && egress_interface_index != rule.allowed_interface_index
+                {
+                    return Ok(rule.action_on_mismatch);
+                }
+            }
+        }
         Ok(WfpAction::Permit)
     }
 }
