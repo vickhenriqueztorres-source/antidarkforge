@@ -1,0 +1,27 @@
+# Fases de vida do canal (ALT-002 §3.3 / D-15)
+# AVISO EPISTÊMICO (R-EPI-01 / R-EPI-03): Valores padrão sem evidência empírica externa. Registrados em docs/hipoteses.md.
+phases:
+  novo:
+    min_days: 14
+    max_uploads_per_week: 0
+    max_metadata_edits_per_week: 0
+    allow_channel_config: basic_once
+    sessions: consumption_short_only
+  aquecendo:
+    min_days: 21
+    max_uploads_per_week: 1
+    max_metadata_edits_per_week: 2
+    allow_channel_config: none_beyond_basic
+    sessions: consumption_plus_studio
+  ativo:
+    min_days: 0
+    max_uploads_per_week: 7
+    max_metadata_edits_per_week: 14
+    allow_channel_config: manual_free
+    sessions: persona
+  resfriando:
+    min_days: 7
+    max_uploads_per_week: 0
+    max_metadata_edits_per_week: 0
+    allow_channel_config: none
+    sessions: consumption_only

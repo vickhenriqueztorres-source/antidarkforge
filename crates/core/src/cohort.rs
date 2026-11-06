@@ -1,9 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+fn default_host_id() -> String {
+    "host-01".to_string()
+}
 
 /// Status de validação de um cohort conforme §4 e R-COH-01 (F19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,10 +26,12 @@ impl CohortStatus {
     }
 }
 
-/// Definição normativa de cohort carregada de `cohorts/*.json`.
+/// Definição normativa de cohort carregada de `cohorts/*.json` (SP-05 e SP-05-R2 / ALT-002).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CohortDefinition {
     pub cohort_key: String,
+    #[serde(default = "default_host_id")]
+    pub host_id: String,
     pub os_template: String,
     pub gpu_renderer: String,
     pub driver_version: String,
@@ -36,6 +42,38 @@ pub struct CohortDefinition {
     pub display_scale: f64,
     pub build_channel: String,
     pub max_profiles: i32,
+}
+
+/// Vínculo de um cohort a um host físico para cálculo de `hardware_shared` (R-HW-01..04).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohortHostBinding {
+    pub cohort_key: String,
+    pub host_id: String,
+}
+
+/// Relatório de compartilhamento de hardware de um cohort em relação a todos os hosts (R-HW-04).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohortHardwareShareReport {
+    pub cohort_key: String,
+    pub host_id: String,
+    /// `true` quando outro cohort reside no mesmo host físico; `false` quando isolado no host.
+    pub hardware_shared_on_host: bool,
+    /// Mapa `other_cohort_key -> bool` indicando se este cohort compartilha hardware com cada outro cohort.
+    pub shared_by_peer_cohort: HashMap<String, bool>,
+}
+
+/// Resultado da verificação de migração de host de um perfil (R-HW-01, R-HW-02, D-17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostMigrationDecision {
+    /// Criação inicial ou abertura no mesmo host original.
+    AllowedSameHost { host_id: String },
+    /// Migração forçada explícita: equivale a trocar de computador, exige evento e fase `resfriando` (R-HW-02).
+    ForcedMigrationRequiresCooling {
+        from_host_id: String,
+        to_host_id: String,
+        required_event: String,
+        target_phase: String,
+    },
 }
 
 /// Inventário real observado no host para validação contra a definição do cohort.
@@ -65,6 +103,7 @@ pub struct ProfileCohortAssignment {
     pub profile_id: Uuid,
     pub cohort_id: Uuid,
     pub cohort_key: String,
+    pub host_id: String,
 }
 
 /// Erros de carregamento e validação de cohort e orçamento de integridade.
@@ -79,8 +118,82 @@ pub enum CohortError {
     #[error("perfil {0} deve pertencer a exatamente um cohort válido (R-COH-02)")]
     MissingOrInvalidCohortAssignment(Uuid),
 
+    #[error("R-HW-01 / R-HW-02 / D-17: perfil existente no host '{from_host_id}' não pode migrar para '{to_host_id}' (segundo host recebe apenas cohorts e canais novos)")]
+    ProfileHostMigrationForbidden {
+        from_host_id: String,
+        to_host_id: String,
+    },
+
     #[error("erro ao ler Apêndice B da arquitetura em {path}: {reason}")]
     AppendixBReadError { path: String, reason: String },
+}
+
+/// Calcula se dois cohorts compartilham o mesmo hardware físico (`hardware_shared` por host — R-HW-04).
+/// Com dois hosts, cohorts em hosts diferentes aparecem como `false`; no mesmo host aparecem como `true`.
+pub fn are_cohorts_hardware_shared(a: &CohortHostBinding, b: &CohortHostBinding) -> bool {
+    a.host_id == b.host_id
+}
+
+/// Avalia o mapa completo de `hardware_shared` por host para uma lista de cohorts (R-HW-04).
+pub fn evaluate_hardware_shared_by_host(
+    cohorts: &[CohortHostBinding],
+) -> HashMap<String, CohortHardwareShareReport> {
+    let mut reports = HashMap::new();
+    for c in cohorts {
+        let mut peer_map = HashMap::new();
+        let mut shared_on_host = false;
+        for other in cohorts {
+            if other.cohort_key == c.cohort_key {
+                continue;
+            }
+            let same_host = are_cohorts_hardware_shared(c, other);
+            if same_host {
+                shared_on_host = true;
+            }
+            peer_map.insert(other.cohort_key.clone(), same_host);
+        }
+        reports.insert(
+            c.cohort_key.clone(),
+            CohortHardwareShareReport {
+                cohort_key: c.cohort_key.clone(),
+                host_id: c.host_id.clone(),
+                hardware_shared_on_host: shared_on_host,
+                shared_by_peer_cohort: peer_map,
+            },
+        );
+    }
+    reports
+}
+
+/// Valida a política de imutabilidade de hardware por perfil (D-17, R-HW-01, R-HW-02).
+pub fn validate_profile_host_assignment(
+    existing_host_id: Option<&str>,
+    target_host_id: &str,
+    force_migration: bool,
+) -> Result<HostMigrationDecision, CohortError> {
+    match existing_host_id {
+        None => Ok(HostMigrationDecision::AllowedSameHost {
+            host_id: target_host_id.to_string(),
+        }),
+        Some(prev) if prev == target_host_id => Ok(HostMigrationDecision::AllowedSameHost {
+            host_id: target_host_id.to_string(),
+        }),
+        Some(prev) => {
+            if !force_migration {
+                Err(CohortError::ProfileHostMigrationForbidden {
+                    from_host_id: prev.to_string(),
+                    to_host_id: target_host_id.to_string(),
+                })
+            } else {
+                Ok(HostMigrationDecision::ForcedMigrationRequiresCooling {
+                    from_host_id: prev.to_string(),
+                    to_host_id: target_host_id.to_string(),
+                    required_event: "hardware_changed".to_string(),
+                    target_phase: "resfriando".to_string(),
+                })
+            }
+        }
+    }
 }
 
 /// Carrega a definição de um cohort a partir do diretório `cohorts_dir` (`cohorts/<cohort_key>.json`).
@@ -244,11 +357,12 @@ pub fn assign_profile_to_cohort(
     if cohort_ids.len() != 1 {
         return Err(CohortError::MissingOrInvalidCohortAssignment(profile_id));
     }
-    let _def = load_cohort_definition(cohorts_dir, cohort_key)?;
+    let def = load_cohort_definition(cohorts_dir, cohort_key)?;
     Ok(ProfileCohortAssignment {
         profile_id,
         cohort_id: cohort_ids[0],
         cohort_key: cohort_key.to_string(),
+        host_id: def.host_id,
     })
 }
 
@@ -315,6 +429,7 @@ pub fn is_patch_path_allowed(file_path: &str, allowed_patterns: &[String]) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode::FullDeploymentFile;
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
@@ -382,5 +497,63 @@ mod tests {
             assign_profile_to_cohort(&cohorts_dir, profile_id, &[c1], "win11-rtx3060-br")
                 .expect("atribuição única válida");
         assert_eq!(assigned.cohort_id, c1);
+        assert_eq!(assigned.host_id, "host-01");
+    }
+
+    #[test]
+    fn test_sp05_r2_two_simulated_hosts_hardware_shared_false_across_hosts_and_true_within_host() {
+        let deploy_path = repo_root().join("config").join("deployment.yaml");
+        let full_cfg = FullDeploymentFile::from_config_file(&deploy_path)
+            .expect("config/deployment.yaml deve ser válido sem placeholders");
+        let spec = full_cfg.deployment.expect("seção deployment deve existir");
+        assert_eq!(spec.operator_country, "BR");
+        assert!(!spec.hosts.is_empty());
+
+        // Simula 2 hosts (host-01 com coh-a e coh-b; host-02 com coh-d) conforme R-HW-02 e R-HW-04
+        let coh_a = CohortHostBinding {
+            cohort_key: "coh-a".to_string(),
+            host_id: "host-01".to_string(),
+        };
+        let coh_b = CohortHostBinding {
+            cohort_key: "coh-b".to_string(),
+            host_id: "host-01".to_string(),
+        };
+        let coh_d = CohortHostBinding {
+            cohort_key: "coh-d".to_string(),
+            host_id: "host-02".to_string(),
+        };
+
+        // Entre coh-a (host-01) e coh-d (host-02), hardware_shared DEVE ser false (R-HW-04)
+        assert!(!are_cohorts_hardware_shared(&coh_a, &coh_d));
+        assert!(!are_cohorts_hardware_shared(&coh_b, &coh_d));
+        // Entre coh-a e coh-b no mesmo host-01, hardware_shared é true
+        assert!(are_cohorts_hardware_shared(&coh_a, &coh_b));
+
+        let map = evaluate_hardware_shared_by_host(&[coh_a, coh_b, coh_d]);
+        assert!(map["coh-a"].hardware_shared_on_host);
+        assert!(map["coh-a"].shared_by_peer_cohort["coh-b"]);
+        assert!(!map["coh-a"].shared_by_peer_cohort["coh-d"]);
+
+        // coh-d está sozinho no host-02 -> hardware_shared_on_host = false e false para todos os peers
+        assert!(!map["coh-d"].hardware_shared_on_host);
+        assert!(!map["coh-d"].shared_by_peer_cohort["coh-a"]);
+        assert!(!map["coh-d"].shared_by_peer_cohort["coh-b"]);
+
+        // D-17 / R-HW-02: Perfil existente em host-01 não migra para host-02 por padrão
+        assert!(matches!(
+            validate_profile_host_assignment(Some("host-01"), "host-02", false),
+            Err(CohortError::ProfileHostMigrationForbidden { .. })
+        ));
+
+        // Migração forçada exige evento 'hardware_changed' e fase 'resfriando' (R-HW-02)
+        assert_eq!(
+            validate_profile_host_assignment(Some("host-01"), "host-02", true).unwrap(),
+            HostMigrationDecision::ForcedMigrationRequiresCooling {
+                from_host_id: "host-01".to_string(),
+                to_host_id: "host-02".to_string(),
+                required_event: "hardware_changed".to_string(),
+                target_phase: "resfriando".to_string(),
+            }
+        );
     }
 }

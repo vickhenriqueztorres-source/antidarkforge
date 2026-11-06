@@ -1,5 +1,6 @@
 {
   "cohort_key": "win11-rtx4070-us",
+  "host_id": "host-02",
   "os_template": "Windows 11 Pro 23H2 (10.0.22631)",
   "gpu_renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0, D3D11)",
   "driver_version": "31.0.15.5123",

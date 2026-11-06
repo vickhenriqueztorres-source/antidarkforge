@@ -1,1 +1,45 @@
 mode: direct
+
+deployment:
+  operator_country: "BR"
+  hosts:
+    - id: host-01
+  network:
+    groups:
+      - id: net-a
+        host: host-01
+        city: "Sao Paulo"
+        asn: "AS28573"
+        transport: wireguard
+        probe:
+          tcpip_endpoint: "https://probe.internal.local/tcpip"
+          latency_alert_ms: 85
+          latency_reject_ms: 180
+      - id: net-b
+        host: host-01
+        city: "Curitiba"
+        asn: "AS18881"
+        transport: wireguard
+        probe:
+          tcpip_endpoint: "https://probe.internal.local/tcpip"
+          latency_alert_ms: 95
+          latency_reject_ms: 190
+      - id: net-c
+        host: host-01
+        city: "Belo Horizonte"
+        asn: "AS262607"
+        transport: socks5
+        probe:
+          tcpip_endpoint: "https://probe.internal.local/tcpip"
+          latency_alert_ms: 90
+          latency_reject_ms: 185
+  media:
+    ffmpeg_path: "C:/tools/ffmpeg/bin/ffmpeg.exe"
+    fpcalc_path: "C:/tools/chromaprint/fpcalc.exe"
+    reuse_policy: block
+    max_concurrent_jobs: 1
+  lifecycle:
+    phases_config: config/lifecycle.yaml
+  automation:
+    real_profiles_default: "off"
+    low_risk_surfaces: []
