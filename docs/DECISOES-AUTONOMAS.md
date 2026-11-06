@@ -1,0 +1,45 @@
+# Decisões Autônomas
+
+Registro de decisões tomadas autonomamente durante a execução dos sub-planos, conforme seção 4 do protocolo de execução.
+
+## D-AUTO-001 — Raiz do repositório e inicialização Git
+- Sub-plano: SP-00
+- Situação: O diretório de trabalho `D:\antidetect` contém o subdiretório `arquitetura-navegador-antidetect`, dentro do qual está a pasta `docs/` com todos os documentos normativos (`docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, `docs/PRD-00-INDICE.md`, etc.), e não havia repositório Git inicializado (`git status` retornou `fatal: not a git repository`).
+- Decisão: Adotar `D:\antidetect\arquitetura-navegador-antidetect` como raiz do monorepo (onde `docs/` já reside na estrutura prevista pela §14 da arquitetura) e inicializar o repositório Git (`git init`) nessa raiz.
+- Alternativas descartadas: Inicializar em `D:\antidetect` (quebraria os caminhos relativos `docs/...` exigidos pela §14 e pelas instruções de execução) ou mover `docs/` para cima (alteraria a estrutura original fornecida pelo usuário).
+- Impacto se estiver errado: baixo
+- Como reverter: Mover os arquivos da raiz de `D:\antidetect\arquitetura-navegador-antidetect` para `D:\antidetect`.
+
+## D-AUTO-002 — Toolchain Rust GNU (1.99.1) via Scoop
+- Sub-plano: SP-00
+- Situação: O ambiente Windows não possui Visual Studio Build Tools (`cl.exe` / `link.exe` MSVC), mas possui `rustup-gnu` (`rustc 1.99.1`, `stable-x86_64-pc-windows-gnu`) e `mingw` (`gcc 16.2.0`) instalados em `C:\Users\brend\scoop`.
+- Decisão: Fixar `channel = "1.99.1"` em `rust-toolchain.toml` e utilizar a toolchain `stable-x86_64-pc-windows-gnu` com `C:\Users\brend\scoop\apps\rustup-gnu\current\.cargo\bin` e `C:\Users\brend\scoop\apps\mingw\current\bin` no `PATH`.
+- Alternativas descartadas: Exigir toolchain MSVC (falharia por falta de `link.exe` do Visual Studio Build Tools).
+- Impacto se estiver errado: baixo
+- Como reverter: Alterar `rust-toolchain.toml` quando Visual Studio Build Tools estiver instalado.
+
+## D-AUTO-003 — Portas do host no `docker-compose.yml`
+- Sub-plano: SP-00
+- Situação: A porta `5432` do host já está ocupada por outro container (`pentest-postgres` em `127.0.0.1:5432->5432/tcp`). Mapear `5432:5432` diretamente faria `docker compose up -d` falhar por conflito de porta.
+- Decisão: Mapear `${POSTGRES_PORT:-5433}:5432` para o PostgreSQL 16 e `${REDIS_PORT:-6380}:6379` para o Redis 7 no `docker-compose.yml`.
+- Alternativas descartadas: Parar containers externos ao projeto (violaria o isolamento de outros projetos na máquina) ou manter `5432:5432` (falharia no `docker compose up -d`).
+- Impacto se estiver errado: baixo
+- Como reverter: Alterar o mapeamento de portas em `docker-compose.yml` para `5432:5432` e `6379:6379`.
+
+## D-AUTO-004 — Linguagem do `control-plane` (Rust/Axum vs Go)
+- Sub-plano: SP-00
+- Situação: Na tabela da §14 de `ARQUITETURA-ANTIDETECT-YOUTUBE.md`, a linha "Control Plane" menciona "Go", porém a §15 (T-011, T-014, T-015, T-041, T-053, T-066), o SP-00 (`services/control-plane/main.rs` dentro do workspace Cargo) e o SP-04 (`services/control-plane/main.rs — Axum`) especificam explicitamente Rust com Axum.
+- Decisão: Implementar `services/control-plane` em Rust (Axum) como membro do workspace Cargo, conforme exigido por SP-00, SP-04, SP-05, SP-09, SP-13, SP-15 e §15 da arquitetura.
+- Alternativas descartadas: Implementar em Go (quebraria `cargo build --workspace`, `cargo test -p control-plane` e todos os entregáveis `.rs` listados nos sub-planos).
+- Impacto se estiver errado: baixo
+- Como reverter: Substituir o crate `services/control-plane` por um módulo Go caso a especificação dos sub-planos mude.
+
+## D-AUTO-005 — Alias de dependência para o crate `core`
+- Sub-plano: SP-00
+- Situação: Os sub-planos exigem que o crate em `crates/core` tenha nome de pacote `core` (para `cargo test -p core`). Porém, em Rust Edition 2021, declarar `core = { path = "..." }` diretamente em `[dependencies]` sombreia o crate nativo `::core` da linguagem, quebrando macros procedurais (`#[tokio::main]`, `#[tokio::test]`, `#[derive(Serialize)]`, `thiserror::Error`).
+- Decisão: Manter `name = "core"` em `crates/core/Cargo.toml` (preservando `cargo test -p core`), reexportar `::core::*` em `crates/core/src/lib.rs` e referenciar o crate nos dependentes via `antidetect_core = { package = "core", path = "..." }` (ou `core = { path = "..." }` com o reexport ativo).
+- Alternativas descartadas: Renomear o pacote em `crates/core/Cargo.toml` (quebraria `cargo test -p core` exigido no SP-01, SP-05, SP-10 e SP-14).
+- Impacto se estiver errado: baixo
+- Como reverter: Remover o alias `package = "core"` caso o crate seja renomeado no futuro.
+
+

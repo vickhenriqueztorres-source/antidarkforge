@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/fingerprint",
+    "crates/network",
+    "crates/supervisor",
+    "crates/vault",
+    "services/control-plane",
+    "services/agent",
+    "services/cdp-gateway",
+]
+exclude = ["apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.7"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "net", "signal"] }

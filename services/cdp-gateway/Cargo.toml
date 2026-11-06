@@ -1,0 +1,11 @@
+[package]
+name = "cdp-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+antidetect_core = { package = "core", path = "../../crates/core" }
+tokio.workspace = true

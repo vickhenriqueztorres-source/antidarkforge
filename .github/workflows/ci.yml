@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (clippy, test, build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check clippy
+        run: cargo clippy --workspace -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Build workspace
+        run: cargo build --workspace
+
+  web:
+    name: TypeScript & Web Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm -r exec tsc --noEmit
+      - name: Build console
+        run: pnpm --filter console build
+      - name: Build desktop
+        run: pnpm --filter desktop tauri build
