@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use axum::{routing::get, Router};
 
 async fn health() -> &'static str {
@@ -12,11 +12,9 @@ async fn health() -> &'static str {
 }
 
 fn ensure_deployment_config(path: &Path) -> Result<()> {
-    // TODO(SP-01): substituir por core::mode::DeploymentMode::load_once
-    if !path.exists() {
-        bail!("Arquivo de configuração obrigatório ausente: {}", path.display());
-    }
-    Ok(())
+    antidetect_core::mode::DeploymentMode::init_once(path)
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 pub fn app() -> Router {

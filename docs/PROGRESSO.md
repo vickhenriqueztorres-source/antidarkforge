@@ -2,8 +2,8 @@
 
 | Sub-plano | Status | Commit | Verificação | Observação |
 |---|---|---|---|---|
-| SP-00 | em-andamento | — | — | — |
-| SP-01 | pendente | — | — | — |
+| SP-00 | concluído | `9efe4a8` | `cargo build/clippy/test --workspace`, `docker compose up -d`, `pnpm --filter console build`, `pnpm --filter desktop tauri build` (todos OK) | Bootstrap completo |
+| SP-01 | em-andamento | — | — | — |
 | SP-02 | pendente | — | — | — |
 | SP-03 | pendente | — | — | — |
 | SP-04 | pendente | — | — | — |

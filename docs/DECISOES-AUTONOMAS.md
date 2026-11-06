@@ -42,4 +42,13 @@ Registro de decisões tomadas autonomamente durante a execução dos sub-planos,
 - Impacto se estiver errado: baixo
 - Como reverter: Remover o alias `package = "core"` caso o crate seja renomeado no futuro.
 
+## D-AUTO-006 — Convenção de diretórios `src/` nos crates e serviços Rust
+- Sub-plano: SP-01
+- Situação: As tabelas de entregáveis dos sub-planos listam caminhos abreviados como `crates/core/mode.rs` ou `services/control-plane/auth.rs`, enquanto o layout padrão do Cargo (usado desde o `SP-00`) organiza módulos dentro de `src/` (`crates/core/src/mode.rs`, `services/control-plane/src/auth.rs`).
+- Decisão: Colocar os módulos dentro do diretório `src/` de cada crate/serviço conforme o padrão Cargo, mantendo os nomes exatos dos módulos e arquivos.
+- Alternativas descartadas: Colocar arquivos `.rs` fora de `src/` com `[lib] path = ...` customizado para cada módulo (não é idiomático em Rust).
+- Impacto se estiver errado: baixo
+- Como reverter: Ajustar caminhos de módulos no `Cargo.toml` ou criar reexports se necessário.
+
+
 

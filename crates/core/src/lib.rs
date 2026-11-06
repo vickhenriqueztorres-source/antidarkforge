@@ -1,10 +1,14 @@
-//! Camada de domínio central (bootstrap SP-00).
-// TODO(SP-01): implementar mode.rs, lock.rs, profile.rs e telemetry.rs.
+//! Camada de domínio central: modo de operação, lock por heartbeat, alocação de perfil e telemetria.
 
 #[doc(hidden)]
 pub use ::core::*;
 
-/// Retorna o identificador do crate para verificação de bootstrap.
+pub mod lock;
+pub mod mode;
+pub mod profile;
+pub mod telemetry;
+
+/// Retorna o identificador do crate.
 pub fn crate_id() -> &'static str {
     "core"
 }
