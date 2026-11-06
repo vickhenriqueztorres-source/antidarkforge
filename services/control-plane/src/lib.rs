@@ -5,6 +5,7 @@ pub mod canary;
 pub mod idempotency;
 pub mod network;
 pub mod rbac;
+pub mod release;
 pub mod routes;
 pub mod scheduler;
 

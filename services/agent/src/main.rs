@@ -1,12 +1,14 @@
-//! Serviço Agent local (SP-14 / SP-15).
+//! Serviço Agent local/remoto em modo PULL sem porta de entrada (SP-14 / SP-15 / R-SEC-08).
 
+pub mod pull;
 pub mod shutdown;
 
-use std::net::SocketAddr;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::{routing::get, Router};
+
+use crate::pull::AgentPullWorker;
 
 async fn health() -> &'static str {
     "ok"
@@ -28,13 +30,9 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "config/deployment.yaml".to_string());
     ensure_deployment_config(Path::new(&config_path))?;
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8081));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .context("Falha ao abrir socket do agent")?;
-    axum::serve(listener, app())
-        .await
-        .context("Erro no servidor HTTP do agent")?;
+    // R-SEC-08: O agente opera exclusivamente por PULL de saída e nunca abre porta de escuta.
+    let worker = AgentPullWorker::new_outbound_only("host-pc-01", "https://127.0.0.1:8080");
+    worker.verify_zero_inbound_ports()?;
     Ok(())
 }
 
