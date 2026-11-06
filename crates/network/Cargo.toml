@@ -5,4 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
+antidetect_core = { package = "core", path = "../core" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+supervisor = { path = "../supervisor" }
 thiserror.workspace = true
+uuid.workspace = true
+vault = { path = "../vault" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[[test]]
+name = "contract_network"
+path = "../../tests/contract/network.rs"
