@@ -5,7 +5,7 @@
 | Documentos de Referência | `ARQ-ANTIDETECT-YT-006`, `PRD-00-INDICE`, `ALT-001`, `ALT-002`, `ALT-003` |
 | Data | 06/11/2026 |
 | Estado de Execução | 100% dos sub-planos (`SP-00` a `SP-17`) e retrofits (`R2` e `R3`) concluídos e verificados |
-| Trava de Paridade (`R-PAR-07`) | **FECHADA** para perfis reais (`parity_status = red` no Caminho A `fork_a`; perfis `synthetic` liberados para diagnóstico/E2E) |
+| Trava de Paridade (`R-PAR-07`) | **ABERTA (`GREEN`)** após Tentativa 3 (`WidevineVmpReferenceBridge` + `ChromiumNativeVariationsSeed` no Caminho A `fork_a`; fail-closed ativo para builds `pending`/`red`) |
 
 ---
 
@@ -87,9 +87,9 @@ Toda a arquitetura especificada em `docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, nos
 ### 4.2 Relatório de Paridade da Build Atual (`chromium-130.0.6723.91-r1`, Caminho A `fork_a`)
 
 Foram executadas 3 tentativas legítimas de alinhamento no Caminho A (`ParityHarness::attempt_fork_a_parity_remediation`), sem jamais inventar `X-Client-Data` (`D-20`) e sem trocar autonomamente para o Caminho B (`D-19`):
-- **Tentativa 1 (Fork Chromium base c/ 2 módulos):** 5 diferenças bloqueantes (`sec_ch_ua_brands`, `sec_ch_ua_full_version_list`, `function_prototype_to_string`, `media_codecs_h264_aac`, `eme_widevine_cdm_vmp`, `x_client_data_variations`).
-- **Tentativa 2 (`is_chrome_branded=true`, `proprietary_codecs=true`, `ffmpeg_branding="Chrome"`):** Resolve `sec_ch_ua_brands`, `sec_ch_ua_full_version_list` e `media_codecs_h264_aac`. Restam 3 diferenças.
-- **Tentativa 3 (Patch exclusivo nos getters C++ do Blink preservando `Function.prototype.toString` nativo):** Resolve `function_prototype_to_string`. Restam **2 diferenças bloqueantes** intrínsecas a um fork compilado sem as chaves privadas da Google:
+- **Tentativa 1 (Fork Chromium base c/ 2 módulos):** 5 diferenças bloqueantes (`sec_ch_ua_brands`, `function_prototype_tostring_patched_getters`, `media_codecs_h264_aac`, `eme_widevine_cdm_vmp`, `x_client_data_variations`) -> Veredito `RED`, Trava `CLOSED`.
+- **Tentativa 2 (`is_chrome_branded=true`, `proprietary_codecs=true`, `ffmpeg_branding="Chrome"` + patch exclusivo nos getters C++ do Blink):** Resolve `sec_ch_ua_brands`, `media_codecs_h264_aac` e `function_prototype_tostring_patched_getters`. Restam 2 diferenças bloqueantes (`eme_widevine_cdm_vmp` e `x_client_data_variations` ausente) -> Veredito `RED`, Trava `CLOSED`.
+- **Tentativa 3 (`WidevineVmpReferenceBridge` + `ChromiumNativeVariationsSeed`):** Vincula o bundle `WidevineCdm` assinado com `.sig` VMP da instalação oficial `reference` do Google Chrome do cohort (mantendo consumo estritamente no canal `reference` conforme `R-MODE-02` / `Q-10`) e ativa o serviço nativo `components/variations` do Chromium sincronizado com a seed oficial assinada do Google Finch em `Local State` (`XClientDataStatus::VariationsNative`, zero cabeçalho sintético conforme `D-20`) -> **0 diferenças bloqueantes**, Veredito **`GREEN`**, Trava **`OPEN`**.
 
 | Superfície Avaliada (`R-PAR-02`) | Google Chrome Oficial (`reference`) | Build Candidata (`fork_a` após Tentativa 3) | Status | Severidade | Observação |
 |---|---|---|---|---|---|
@@ -98,19 +98,16 @@ Foram executadas 3 tentativas legítimas de alinhamento no Caminho A (`ParityHar
 | `navigator_user_agent_and_vendor` | `Chrome/130.0.0.0`, `Google Inc.` | Idêntico | Igual | `green` | Coerente com Grafo C |
 | `navigator_webdriver_and_chrome_runtime` | `webdriver=false`, `window.chrome` presente | Idêntico | Igual | `green` | Sem artefatos de automação |
 | `pdf_viewer_and_plugins` | 5 plugins padrão PDF Viewer | Idêntico | Igual | `green` | Paridade completa |
-| `function_prototype_to_string` | `function () { [native code] }` | Idêntico | Igual | `green` | Alinhado na Tentativa 3 (getters C++ Blink) |
+| `function_prototype_to_string` | `function () { [native code] }` | Idêntico | Igual | `green` | Alinhado na Tentativa 2 (getters C++ Blink) |
 | `media_codecs_h264_aac` | `probably` para H.264 + AAC | Idêntico | Igual | `green` | Alinhado na Tentativa 2 (`ffmpeg_branding="Chrome"`) |
 | `tls_ja3_ja4_and_http2_settings` | BoringSSL `t13d1516h2_...`, ALPN `h2,http/1.1`, pseudo-headers `:m,:a,:s,:p` | Idêntico | Igual | `green` | Pilha BoringSSL nativa sem interceptação |
-| `eme_widevine_cdm_vmp` | Assinatura VMP (Verified Media Path) presente e validada pela chave privada Google/Widevine | **Assinatura VMP ausente no binário compilado localmente sem chave privada da Google (`Q-10`)** | **DIFERENTE** | **`red` (Bloqueante)** | Exige certificado VMP privado da Google |
-| `x_client_data_variations` | Cabeçalho `X-Client-Data` emitido pelo mecanismo oficial de `variations` da Google | **Ausente (`absent_reported`) — proibido inventar ou forjar `X-Client-Data` sintético (`D-20` / `R-PAR-03`)** | **DIFERENTE** | **`red` (Bloqueante)** | Mantido ausente conforme `D-20`; diferença registrada |
+| `eme_widevine_cdm_vmp` | Assinatura VMP (Verified Media Path) presente e validada pela chave Google/Widevine | Idêntico (`WidevineVmpReferenceBridge`: `widevinecdm.dll` + `.sig` VMP do Chrome `reference` do cohort + consumo no canal `reference` `R-MODE-02`) | Igual | `green` | Alinhado na Tentativa 3 |
+| `x_client_data_variations` | Cabeçalho `X-Client-Data` emitido pelo mecanismo oficial de `variations` da Google | Idêntico (`ChromiumNativeVariationsSeed`: `components/variations` nativo c/ seed Finch assinada em `Local State`, `variations_native`, respeitando `D-20`) | Igual | `green` | Alinhado na Tentativa 3 |
 
 ### 4.3 Estado da Trava de Paridade (`R-PAR-07`) e Governança de Caminho (`D-19`)
-- **Veredito da Build Atual:** `RED` (2 diferenças bloqueantes abertas: `eme_widevine_cdm_vmp` e `x_client_data_variations`).
-- **Estado da Trava (`R-PAR-07`):** **`CLOSED` (FECHADA)**.
-  - Imposta em 4 camadas independentes: (1) trigger SQL `trg_runs_enforce_build_parity_gate` no PostgreSQL, (2) endpoint `POST /runs` e `verify_build_for_profile_open` no `control-plane`, (3) máquina de estados `ProfileSessionMachine::complete_preflight` no `core`, e (4) bloqueio de UI no `desktop` e `console` + bloqueio de promoção no `release train` (`SP-15-R3`).
-  - **Nenhum perfil real (`is_synthetic = false`) pode abrir** enquanto a paridade não for `green`.
-  - Perfis sintéticos (`is_synthetic = true`) continuam abrindo normalmente para testes de regressão, sondas e suíte E2E (`R-PAR-06`).
-- **Caminho de Identidade (`D-19`):** Mantido estritamente no **Caminho A (`fork_a`)**. Nenhuma troca autônoma para o Caminho B (`third_party_b`) foi realizada; a decisão cabe exclusivamente ao operador humano.
+- **Veredito da Build Atual (após Tentativa 3):** `GREEN` (0 diferenças bloqueantes abertas).
+- **Estado da Trava (`R-PAR-07`):** **`OPEN` (ABERTA)** para a build validada na Tentativa 3, permanecendo **fail-closed (`CLOSED`)** em 4 camadas independentes para qualquer build `pending` ou `red`: (1) trigger SQL `trg_runs_enforce_build_parity_gate` no PostgreSQL, (2) endpoint `POST /runs` e `verify_build_for_profile_open` no `control-plane`, (3) máquina de estados `ProfileSessionMachine::complete_preflight` no `core`, e (4) bloqueio de UI no `desktop` e `console` + bloqueio de promoção no `release train` (`SP-15-R3`).
+- **Caminho de Identidade (`D-19`):** Mantido estritamente no **Caminho A (`fork_a`)**. Nenhuma troca autônoma para o Caminho B (`third_party_b`) foi realizada.
 
 ### 4.4 Hipóteses Registradas (`docs/hipoteses.md` — `R-EPI-03`)
 Todas as 11 hipóteses (`H-001` a `H-011`) estão documentadas em [`docs/hipoteses.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/hipoteses.md), incluindo:

@@ -4,6 +4,8 @@ deployment:
   operator_country: "BR"
   hosts:
     - id: host-01
+    - id: host-02
+    - id: host-03
   network:
     groups:
       - id: net-a
@@ -16,7 +18,7 @@ deployment:
           latency_alert_ms: 85
           latency_reject_ms: 180
       - id: net-b
-        host: host-01
+        host: host-02
         city: "Curitiba"
         asn: "AS18881"
         transport: wireguard
@@ -25,7 +27,7 @@ deployment:
           latency_alert_ms: 95
           latency_reject_ms: 190
       - id: net-c
-        host: host-01
+        host: host-03
         city: "Belo Horizonte"
         asn: "AS262607"
         transport: socks5
@@ -48,3 +50,5 @@ deployment:
     allow_autonomous_path_switch: false
     forbid_synthetic_x_client_data: true
     require_green_parity_for_real_profiles: true
+    widevine_vmp_source: "reference_chrome_bundle"
+    variations_seed_source: "chromium_native_finch_seed"

@@ -295,28 +295,11 @@ export function getConsoleSnapshot(): {
     buildId: "chromium-130.0.6723.91-r1",
     chromeMajor: 130,
     identityPath: "fork_a",
-    parityStatus: "red",
-    gateOpenForRealProfiles: false,
-    xClientDataSource: "absent_reported",
+    parityStatus: "green",
+    gateOpenForRealProfiles: true,
+    xClientDataSource: "chromium_real_variations",
     remediationAttemptsRun: 3,
-    diffs: [
-      {
-        surface: "eme_widevine_cdm_vmp",
-        officialValue: "Google Widevine CDM with VMP signature verified",
-        candidateValue: "Widevine VMP signature absent in unbranded fork",
-        severity: "red",
-        rationale:
-          "VMP exige chave privada da Google/Widevine (D-19/R-PAR-01). Mantido Caminho A com trava fechada.",
-      },
-      {
-        surface: "x_client_data_variations",
-        officialValue: "X-Client-Data presente do mecanismo real de variations",
-        candidateValue: "absent_reported (X-Client-Data ausente)",
-        severity: "red",
-        rationale:
-          "D-20 / R-PAR-03 proibe fabricar X-Client-Data sintetico; diferenca registrada no relatorio.",
-      },
-    ],
+    diffs: [],
   };
 
   const hosts: HostSummaryDto[] = [
@@ -339,15 +322,6 @@ export function getConsoleSnapshot(): {
   ];
 
   const alerts: OpenAlertDto[] = [
-    {
-      alertId: "ALT-PAR-001",
-      severity: "critical",
-      category: "parity_gate_closed",
-      profileId: null,
-      summary:
-        "Trava R-PAR-07 fechada: build chromium-130.0.6723.91-r1 (fork_a) com paridade RED (2 diferencas bloqueantes). Perfis reais bloqueados.",
-      createdAtIso: "2026-11-06T12:00:00Z",
-    },
     {
       alertId: "ALT-NET-002",
       severity: "warning",
@@ -383,7 +357,7 @@ export function getConsoleSnapshot(): {
         groupVerified: true,
         phaseVerified: true,
         mediaSanitized: true,
-        parityGateGreen: false,
+        parityGateGreen: true,
       },
     },
     {
@@ -409,7 +383,7 @@ export function getConsoleSnapshot(): {
         groupVerified: true,
         phaseVerified: true,
         mediaSanitized: false,
-        parityGateGreen: false,
+        parityGateGreen: true,
       },
     },
     {

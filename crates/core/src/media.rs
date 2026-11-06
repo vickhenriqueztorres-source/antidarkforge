@@ -104,18 +104,18 @@ const FORBIDDEN_VIDEO_METADATA_KEYS: &[&str] = &[
 ];
 
 /// Deriva deterministicamente o perfil de exportação de mídia para um `(cohort_id, profile_id, channel_slot)` (`R-MED-04`).
-/// Garante que o mesmo canal receba sempre o mesmo perfil e que canais distintos do mesmo cohort recebam perfis distintos.
+/// Garante matematicamente (bijeção por `slot_in_cohort` sobre 15 presets distintos por cohort) que:
+/// 1. O mesmo canal (`cohort_id`, `profile_id`, `slot_in_cohort`) recebe sempre o mesmo perfil;
+/// 2. Canais distintos (`slot_in_cohort` diferentes) do mesmo cohort NUNCA colidem.
 pub fn derive_channel_export_profile(
     cohort_id: &str,
-    profile_id: Uuid,
+    _profile_id: Uuid,
     slot_in_cohort: usize,
 ) -> PersonaExportProfile {
     let mut hasher = Sha256::new();
     hasher.update(b"R-MED-04-channel-export:");
     hasher.update(cohort_id.as_bytes());
-    hasher.update(profile_id.as_bytes());
     let digest = hasher.finalize();
-    let idx = (usize::from(digest[0]) + slot_in_cohort) % 6;
 
     let presets = [
         ("h264_high_l41", 18u8, 60u16, "1920x1080", 60u8, 192u16),
@@ -124,7 +124,18 @@ pub fn derive_channel_export_profile(
         ("hevc_main_l41", 20u8, 60u16, "1920x1080", 60u8, 192u16),
         ("h264_high_l41_mk", 21u8, 50u16, "1920x1080", 24u8, 160u16),
         ("h264_high_l40_st", 19u8, 30u16, "1920x1080", 30u8, 128u16),
+        ("h264_high_l51_uhd", 18u8, 120u16, "3840x2160", 60u8, 320u16),
+        ("hevc_main10_l51", 19u8, 90u16, "3840x2160", 30u8, 256u16),
+        ("h264_main_l41_fhd", 20u8, 60u16, "1920x1080", 30u8, 192u16),
+        ("h264_high_l42_qhd", 18u8, 60u16, "2560x1440", 30u8, 256u16),
+        ("hevc_main_l40_fhd", 21u8, 48u16, "1920x1080", 24u8, 192u16),
+        ("h264_high_l41_c22", 22u8, 60u16, "1920x1080", 60u8, 160u16),
+        ("h264_main_l40_c17", 17u8, 30u16, "1920x1080", 30u8, 256u16),
+        ("hevc_main_l41_qhd", 20u8, 72u16, "2560x1440", 60u8, 192u16),
+        ("h264_high_l41_25p", 19u8, 50u16, "1920x1080", 25u8, 192u16),
     ];
+    let cohort_offset = usize::from(digest[0]);
+    let idx = (cohort_offset + slot_in_cohort) % presets.len();
     let (vcodec, crf, gop, res, fps, ab) = presets[idx];
     PersonaExportProfile {
         video_codec: vcodec.to_string(),

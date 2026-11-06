@@ -99,6 +99,14 @@ pub enum BrowserIdentityPath {
     ThirdPartyB,
 }
 
+fn default_widevine_vmp_source() -> String {
+    "reference_chrome_bundle".to_string()
+}
+
+fn default_variations_seed_source() -> String {
+    "chromium_native_finch_seed".to_string()
+}
+
 /// Seção `browser_identity` de `deployment.yaml` (ALT-003 §4 / D-19, D-20, R-PAR-05..07).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentBrowserIdentitySection {
@@ -106,6 +114,10 @@ pub struct DeploymentBrowserIdentitySection {
     pub allow_autonomous_path_switch: bool,
     pub forbid_synthetic_x_client_data: bool,
     pub require_green_parity_for_real_profiles: bool,
+    #[serde(default = "default_widevine_vmp_source")]
+    pub widevine_vmp_source: String,
+    #[serde(default = "default_variations_seed_source")]
+    pub variations_seed_source: String,
 }
 
 impl Default for DeploymentBrowserIdentitySection {
@@ -115,6 +127,8 @@ impl Default for DeploymentBrowserIdentitySection {
             allow_autonomous_path_switch: false,
             forbid_synthetic_x_client_data: true,
             require_green_parity_for_real_profiles: true,
+            widevine_vmp_source: default_widevine_vmp_source(),
+            variations_seed_source: default_variations_seed_source(),
         }
     }
 }

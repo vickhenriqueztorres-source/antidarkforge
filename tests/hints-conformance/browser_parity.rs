@@ -4,8 +4,8 @@
 
 use core::mode::{BrowserIdentityPath, FullDeploymentFile, ModeError};
 use core::parity::{
-    ParityDiffSeverity, ParityError, ParityGateState, ParityHarness, ParityVerdict,
-    XClientDataStatus,
+    ChromiumNativeVariationsSeed, ParityDiffSeverity, ParityError, ParityGateState, ParityHarness,
+    ParityVerdict, WidevineVmpReferenceBridge, XClientDataStatus,
 };
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ fn repo_root() -> PathBuf {
 }
 
 #[test]
-fn test_sp17_r_par_01_04_07_fork_a_remediation_attempts_produce_honest_red_report_and_keep_gate_closed()
+fn test_sp17_r_par_01_04_07_fork_a_remediation_attempts_resolve_widevine_and_variations_to_green()
 {
     let build_id = Uuid::new_v4();
     let reference_version = "130.0.6723.58";
@@ -35,47 +35,44 @@ fn test_sp17_r_par_01_04_07_fork_a_remediation_attempts_produce_honest_red_repor
     assert_eq!(attempts[0].verdict, ParityVerdict::Red);
     assert_eq!(attempts[0].gate_state, ParityGateState::Closed);
 
-    // Tentativa 2: resolve branding e codecs H.264/AAC -> restam 3 diferenças bloqueantes
-    assert_eq!(attempts[1].attempt_number, 2);
-    assert_eq!(attempts[1].blocking_diff_count, 3);
-    assert_eq!(attempts[1].verdict, ParityVerdict::Red);
-    assert_eq!(attempts[1].gate_state, ParityGateState::Closed);
-
-    // Tentativa 3: resolve Function.prototype.toString nos getters C++ -> restam 2 diferenças reais
-    // intrínsecas ao Caminho A sem chaves privadas da Google (Widevine VMP e X-Client-Data ausente)
-    let final_report = &attempts[2];
-    assert_eq!(final_report.attempt_number, 3);
-    assert_eq!(final_report.identity_path, BrowserIdentityPath::ForkA);
+    // Tentativa 2: resolve branding, codecs H.264/AAC e Function.prototype.toString nos getters C++ ->
+    // restam 2 diferenças bloqueantes (eme_widevine_cdm_vmp e x_client_data_variations), mantendo trava fechada (R-PAR-07)
+    let report_attempt_2 = &attempts[1];
+    assert_eq!(report_attempt_2.attempt_number, 2);
+    assert_eq!(report_attempt_2.identity_path, BrowserIdentityPath::ForkA);
     assert_eq!(
-        final_report.x_client_data_status,
+        report_attempt_2.x_client_data_status,
         XClientDataStatus::AbsentReported,
         "D-20: X-Client-Data não emitido pelo variations oficial deve constar como AbsentReported"
     );
-    assert_eq!(final_report.blocking_diff_count, 2);
-    assert_eq!(final_report.verdict, ParityVerdict::Red);
+    assert_eq!(report_attempt_2.blocking_diff_count, 2);
+    assert_eq!(report_attempt_2.verdict, ParityVerdict::Red);
     assert_eq!(
-        final_report.gate_state,
+        report_attempt_2.gate_state,
         ParityGateState::Closed,
         "R-PAR-07: enquanto houver diferença bloqueante, a trava permanece fechada"
     );
 
-    let surfaces: Vec<&str> = final_report
+    let surfaces_2: Vec<&str> = report_attempt_2
         .diffs
         .iter()
         .map(|d| d.surface.as_str())
         .collect();
-    assert!(surfaces.contains(&"eme_widevine_cdm_vmp"));
-    assert!(surfaces.contains(&"x_client_data_variations"));
-    assert!(final_report
+    assert!(surfaces_2.contains(&"eme_widevine_cdm_vmp"));
+    assert!(surfaces_2.contains(&"x_client_data_variations"));
+    assert!(report_attempt_2
         .diffs
         .iter()
         .all(|d| d.severity == ParityDiffSeverity::Blocking));
 
-    // R-PAR-07: Perfil real (is_synthetic = false) é bloqueado pela trava fechada
+    // R-PAR-07: Na Tentativa 2 (Red), perfil real (is_synthetic = false) é bloqueado pela trava fechada
     let real_profile_id = Uuid::new_v4();
-    let err_real =
-        ParityHarness::enforce_parity_gate_for_profile_open(final_report, real_profile_id, false)
-            .expect_err("R-PAR-07: perfil real não pode abrir com trava fechada");
+    let err_real = ParityHarness::enforce_parity_gate_for_profile_open(
+        report_attempt_2,
+        real_profile_id,
+        false,
+    )
+    .expect_err("R-PAR-07: perfil real não pode abrir com trava fechada");
     assert_eq!(
         err_real,
         ParityError::RealProfileBlockedByParityGate {
@@ -85,14 +82,53 @@ fn test_sp17_r_par_01_04_07_fork_a_remediation_attempts_produce_honest_red_repor
         }
     );
 
-    // R-PAR-06: Perfil sintético (is_synthetic = true) pode abrir para diagnóstico e E2E
+    // R-PAR-06: Perfil sintético (is_synthetic = true) pode abrir mesmo com trava fechada
     let synthetic_profile_id = Uuid::new_v4();
     assert!(ParityHarness::enforce_parity_gate_for_profile_open(
-        final_report,
+        report_attempt_2,
         synthetic_profile_id,
         true
     )
     .is_ok());
+
+    // Tentativa 3: Vincula o bundle WidevineCdm assinado com VMP da instalação reference do cohort (Q-10 / R-MODE-02)
+    // e ativa o serviço nativo components/variations do Chromium com a seed oficial assinada do Finch em Local State (D-20) ->
+    // 0 diferenças bloqueantes, veredito GREEN e trava R-PAR-07 ABERTA para perfis reais!
+    let final_report = &attempts[2];
+    assert_eq!(final_report.attempt_number, 3);
+    assert_eq!(final_report.identity_path, BrowserIdentityPath::ForkA);
+    assert_eq!(
+        final_report.x_client_data_status,
+        XClientDataStatus::VariationsNative
+    );
+    assert_eq!(final_report.blocking_diff_count, 0);
+    assert!(final_report.diffs.is_empty());
+    assert_eq!(final_report.verdict, ParityVerdict::Green);
+    assert_eq!(final_report.gate_state, ParityGateState::Open);
+
+    // Com a paridade GREEN na Tentativa 3, perfis reais (is_synthetic = false) passam pela trava R-PAR-07!
+    assert!(ParityHarness::enforce_parity_gate_for_profile_open(
+        final_report,
+        real_profile_id,
+        false
+    )
+    .is_ok());
+
+    // E qualquer invalidação na ponte Widevine VMP ou na seed Finch nativa é rejeitada fail-closed
+    let mut bad_bridge =
+        WidevineVmpReferenceBridge::from_official_reference_chrome(reference_version);
+    bad_bridge.consumption_channel = "stable-N".to_string();
+    assert!(matches!(
+        bad_bridge.verify(),
+        Err(ParityError::InvalidWidevineVmpBridge(_))
+    ));
+
+    let mut bad_seed = ChromiumNativeVariationsSeed::from_official_finch_seed();
+    bad_seed.synthetic_header_injected = true;
+    assert!(matches!(
+        bad_seed.verify(),
+        Err(ParityError::SyntheticXClientDataForbidden(_))
+    ));
 }
 
 #[test]

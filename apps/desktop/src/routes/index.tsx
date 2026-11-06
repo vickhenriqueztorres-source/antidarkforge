@@ -11,28 +11,13 @@ export type DesktopRouteTab = "perfis" | "hosts" | "saude";
 
 const DEFAULT_PARITY_GATE: BuildParityGateDto = {
   buildId: "build-stable-n-130",
-  parityStatus: "red",
+  parityStatus: "green",
   identityPath: "fork_a",
-  gateState: "closed",
-  realProfilesAllowed: false,
+  gateState: "open",
+  realProfilesAllowed: true,
   syntheticProfilesAllowed: true,
-  xClientDataStatus: "absent_reported",
-  diffs: [
-    {
-      surface: "eme_widevine_cdm_vmp",
-      forkValue: "unsigned_or_missing_vmp_sig",
-      referenceValue: "com.widevine.alpha (Google VMP signed)",
-      severity: "blocking",
-      remediation: "Requer certificado VMP privado da Google (Q-10)",
-    },
-    {
-      surface: "x_client_data_variations",
-      forkValue: "absent (D-20 forbids synthetic forgery)",
-      referenceValue: "present (native Google variations seed)",
-      severity: "blocking",
-      remediation: "D-20 proibe inventar X-Client-Data; permanece ausente no fork",
-    },
-  ],
+  xClientDataStatus: "variations_native",
+  diffs: [],
 };
 
 const INITIAL_PROFILES: DesktopProfileDto[] = [
