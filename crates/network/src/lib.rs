@@ -1,12 +1,16 @@
 //! Camada de rede: abstração `NetworkProvider`, `DirectProvider`, `ProxiedProvider`, vinculação de interface e WFP por SID.
 
 pub mod allowlist;
+pub mod breaker;
 pub mod bypass;
 pub mod direct;
 pub mod dns;
 pub mod etw;
+pub mod health;
 pub mod interface;
 pub mod ipv6;
+pub mod killswitch;
+pub mod probe;
 pub mod provider;
 pub mod proxied;
 pub mod qos;
@@ -738,5 +742,164 @@ mod tests {
             detector.profile_containment_status(profile_id),
             ProfileContainmentStatus::Cooling
         );
+    }
+
+    #[test]
+    fn test_sp13_proxied_exclusivity_ja4_killswitch_containment_15_profiles_and_circuit_breaker() {
+        use std::net::SocketAddr;
+        use antidetect_core::mode::GroupTransport;
+        use crate::breaker::{
+            ProxyBreakerError, ProxyBreakerState, ProxyCircuitBreaker,
+            PROXY_QUARANTINE_DURATION_SECS,
+        };
+        use crate::health::{DedicatedProxyDescriptor, ProxyExclusivityRegistry, ProxyHealthError};
+        use crate::killswitch::{EstablishedProfileConnection, LocalWfpKillSwitch};
+        use crate::probe::{execute_tunnel_bound_probe, EstablishedTunnelHandle};
+        use crate::proxied::{LiveTunnelConfig, ProxiedProvider};
+
+        // 1. R-NET-02 & R-NET-10 (F17): Exclusividade por perfil e rejeição de proxy que altera handshake JA3/JA4
+        let mut registry = ProxyExclusivityRegistry::new();
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let proxy_ok = DedicatedProxyDescriptor {
+            endpoint_id: "proxy-ded-01".to_string(),
+            egress_ip: IpAddr::from_str("177.54.144.10").unwrap(),
+            is_rotating_shared_pool: false,
+            baseline_ja3_ja4: "t13d1516h2_8daaf6152771_02713d6af862".to_string(),
+            observed_ja3_ja4: "t13d1516h2_8daaf6152771_02713d6af862".to_string(),
+        };
+        registry
+            .validate_and_assign_proxy(p1, &proxy_ok)
+            .expect("1º perfil aloca proxy dedicado");
+
+        // Segundo perfil tentando usar o mesmo proxy -> bloqueado (R-NET-02)
+        assert_eq!(
+            registry.validate_and_assign_proxy(p2, &proxy_ok),
+            Err(ProxyHealthError::SharedProxyForbidden {
+                endpoint_id: "proxy-ded-01".to_string(),
+                existing_profile_id: p1,
+            })
+        );
+
+        // Proxy que altera handshake JA3/JA4 -> rejeitado (R-NET-10 / F17)
+        let mut proxy_mitm = proxy_ok.clone();
+        proxy_mitm.endpoint_id = "proxy-mitm-02".to_string();
+        proxy_mitm.egress_ip = IpAddr::from_str("177.54.144.20").unwrap();
+        proxy_mitm.observed_ja3_ja4 = "t13d1516h2_MITM_ALTERED_HASH".to_string();
+        assert!(matches!(
+            registry.validate_and_assign_proxy(p2, &proxy_mitm),
+            Err(ProxyHealthError::HandshakeAlteredByProxy { .. })
+        ));
+
+        // 2. R-NET-22: Probe atravessando o túnel (impossível sem EstablishedTunnelHandle)
+        let handle = EstablishedTunnelHandle::establish_checked(
+            p1,
+            "proxy-ded-01",
+            GroupTransport::Wireguard,
+            21,
+            true,
+            proxy_ok.egress_ip,
+        )
+        .unwrap();
+        let probe_ok = execute_tunnel_bound_probe(&handle, proxy_ok.egress_ip).unwrap();
+        assert!(probe_ok.bypassed_host_route);
+
+        // 3. R-NET-25: 3 falhas consecutivas colocam o proxy em quarentena por 15 min (900 s)
+        let mut breaker = ProxyCircuitBreaker::new("proxy-ded-01");
+        assert!(breaker.ensure_available().is_ok());
+        breaker.record_failure();
+        breaker.record_failure();
+        assert!(breaker.ensure_available().is_ok());
+        assert_eq!(
+            breaker.record_failure(),
+            ProxyBreakerState::Quarantined {
+                remaining_secs: PROXY_QUARANTINE_DURATION_SECS
+            }
+        );
+        assert_eq!(
+            breaker.ensure_available(),
+            Err(ProxyBreakerError::ProxyInQuarantine {
+                endpoint_id: "proxy-ded-01".to_string(),
+                remaining_secs: 900,
+            })
+        );
+
+        // 4. R-NET-15 (F16) + R-NET-20 + ALT-002 §5: Kill switch local via WFP + TCP RST em conexões estabelecidas,
+        //    cobrindo wireguard e socks5, zero pacotes na linha física e containment_ms p95 <= 3.000 ms sob 15 perfis
+        let wfp = Arc::new(InMemoryWfpEngine::new());
+        let ks = LocalWfpKillSwitch::new(wfp.clone());
+        let mut reports = Vec::with_capacity(15);
+
+        for idx in 0..15u64 {
+            let prof_id = Uuid::new_v4();
+            let sid = format!("S-1-5-21-8000-9000-{}", 1000 + idx);
+            let transport = if idx.is_multiple_of(2) {
+                GroupTransport::Wireguard
+            } else {
+                GroupTransport::Socks5
+            };
+            wfp.install_interface_binding(prof_id, &sid, 21).unwrap();
+
+            let mut conns = vec![EstablishedProfileConnection {
+                connection_id: Uuid::new_v4(),
+                profile_id: prof_id,
+                process_sid: sid.clone(),
+                transport,
+                local_addr: SocketAddr::from_str("10.66.1.2:51000").unwrap(),
+                remote_addr: SocketAddr::from_str("142.250.190.46:443").unwrap(),
+                reset_sent: false,
+            }];
+
+            let rep = ks
+                .engage_for_profile(prof_id, &sid, transport, &mut conns, 150 + idx * 40)
+                .unwrap();
+            assert!(rep.wfp_hard_blocked);
+            assert_eq!(rep.established_connections_reset, 1);
+            assert!(conns[0].reset_sent, "§6.6: conexão estabelecida deve receber RST");
+            assert_eq!(
+                rep.direct_packets_leaked_on_physical_line, 0,
+                "R-NET-15 / F16: zero pacotes diretos na linha física após queda do túnel"
+            );
+            reports.push(rep);
+        }
+
+        let p95 = ks
+            .verify_15_profiles_containment_slo(&reports)
+            .expect("containment_ms p95 sob 15 perfis deve ser <= 3000 ms");
+        assert!(p95 <= 3_000);
+
+        // 5. ProxiedProvider real (new_live) funciona ponta a ponta sem alterar DirectProvider nem NetworkProvider
+        let iface_id = Uuid::new_v4();
+        let live_provider = ProxiedProvider::new_live(
+            wfp,
+            LiveTunnelConfig {
+                proxy: proxy_ok.clone(),
+                transport: GroupTransport::Wireguard,
+                tunnel_interface_index: 21,
+                tunnel_link_up: true,
+            },
+        );
+        let ctx = NetworkProfileContext {
+            profile_id: p1,
+            process_sid: "S-1-5-21-8000-9000-9999".to_string(),
+            requested_interface_id: Some(iface_id),
+            host_interfaces: vec![HostInterfaceDescriptor {
+                interface_id: iface_id,
+                interface_index: 21,
+                name: "wg-proxy-01".to_string(),
+                line_label: "tunnel-01".to_string(),
+                link_up: true,
+                local_ip: Some(IpAddr::from_str("10.66.1.2").unwrap()),
+                expected_egress_ip: Some(proxy_ok.egress_ip),
+            }],
+            observed_egress_ip: Some(proxy_ok.egress_ip),
+        };
+        let plan = live_provider.prepare(&ctx).expect("prepare live ProxiedProvider");
+        let health = live_provider
+            .health_check(&plan)
+            .expect("health_check live ProxiedProvider");
+        assert!(health.healthy);
+        assert_eq!(health.verified_egress_ip, proxy_ok.egress_ip);
+        live_provider.teardown(&plan);
     }
 }

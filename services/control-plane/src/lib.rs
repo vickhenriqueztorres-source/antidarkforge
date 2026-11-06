@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod auth;
+pub mod bandwidth;
 pub mod builds;
 pub mod canary;
 pub mod idempotency;
