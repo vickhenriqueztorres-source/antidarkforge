@@ -52,10 +52,10 @@ Consolidar e validar de ponta a ponta todas as correções dos sub-planos `SP-18
 
 ## 4. Critério de Aceitação
 
-- [ ] Todos os testes de `SP-18`, `SP-19`, `SP-20` e `SP-21` passam sem erros
-- [ ] Suíte de caos valida os 3 pilares da `ALT-004` dentro do SLO
-- [ ] `apps/console` e `apps/desktop` compilam sem erros nem warnings
-- [ ] `docs/PROGRESSO.md`, `docs/RELATORIO-FINAL.md`, `docs/hipoteses.md` e `docs/DECISOES-AUTONOMAS.md` atualizados
+- [x] Todos os testes de `SP-18`, `SP-19`, `SP-20` e `SP-21` passam sem erros
+- [x] Suíte de caos valida os 3 pilares da `ALT-004` dentro do SLO
+- [x] `apps/console` e `apps/desktop` compilam sem erros nem warnings
+- [x] `docs/PROGRESSO.md`, `docs/RELATORIO-FINAL.md`, `docs/hipoteses.md` e `docs/DECISOES-AUTONOMAS.md` atualizados
 
 ---
 

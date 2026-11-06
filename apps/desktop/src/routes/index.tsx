@@ -184,9 +184,13 @@ export function DesktopRoutesView(): React.JSX.Element {
 
       {activeTab === "hosts" && (
         <section aria-label="Rota de Hosts">
-          <h2>Hosts Fisicos e Cohorts (R-HW-01..04)</h2>
+          <h2>Hosts Fisicos e Cohorts (R-HW-01..08 / SP-18 / SP-20)</h2>
           <p>
-            Host ativo: <strong>host-01</strong> (Windows 11 23H2, RTX 3060, fuso America/Sao_Paulo). Segundo host entra por configuracao recebendo apenas cohorts e canais novos (D-17).
+            Topologia Multi-Host ativa (hardware_shared = false entre grupos):{" "}
+            <strong>host-01</strong> (net-a / RTX 3060, MSS 1380 WG),{" "}
+            <strong>host-02</strong> (net-b / RTX 4060, MSS 1380 WG) e{" "}
+            <strong>host-03</strong> (net-c / AMD RX 7600, MSS 1380 WG) em
+            WireGuard com motor WFP <code>NT AUTHORITY\SYSTEM</code> (S-1-5-18).
           </p>
         </section>
       )}

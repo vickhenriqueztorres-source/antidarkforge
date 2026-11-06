@@ -2,16 +2,17 @@
 
 | Campo | Valor |
 |---|---|
-| Documentos de Referência | `ARQ-ANTIDETECT-YT-006`, `PRD-00-INDICE`, `ALT-001`, `ALT-002`, `ALT-003` |
+| Documentos de Referência | `ARQ-ANTIDETECT-YT-006`, `PRD-00-INDICE`, `ALT-001`, `ALT-002`, `ALT-003`, `ALT-004` |
 | Data | 06/11/2026 |
-| Estado de Execução | 100% dos sub-planos (`SP-00` a `SP-17`) e retrofits (`R2` e `R3`) concluídos e verificados |
+| Estado de Execução | 100% dos sub-planos (`SP-00` a `SP-21`) e retrofits (`R2` e `R3`) concluídos e verificados |
 | Trava de Paridade (`R-PAR-07`) | **ABERTA (`GREEN`)** após Tentativa 3 (`WidevineVmpReferenceBridge` + `ChromiumNativeVariationsSeed` no Caminho A `fork_a`; fail-closed ativo para builds `pending`/`red`) |
+| Isolamento Multi-Host (`ALT-004`) | **ATIVO (`hardware_shared = false` entre grupos)**: 3 hosts dedicados (`host-01`, `host-02`, `host-03`), 3 grupos em `wireguard` (`net-a`, `net-b`, `net-c`) com `verify_tcpip_stack_coherence` (`TTL=128`, `MSS=1380`) e motor WFP sob `NT AUTHORITY\SYSTEM` (`S-1-5-18`) fail-closed |
 
 ---
 
 ## 1. Resumo Executivo
 
-Toda a arquitetura especificada em `docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, nos sub-planos `SP-00` a `SP-17` e nas emendas de escopo `ALT-001`, `ALT-002` e `ALT-003` foi implementada, testada e verificada no monorepo:
+Toda a arquitetura especificada em `docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, nos sub-planos `SP-00` a `SP-21` e nas emendas de escopo `ALT-001`, `ALT-002`, `ALT-003` e `ALT-004` foi implementada, testada e verificada no monorepo:
 
 - **Workspace Rust (7 crates/serviços):** `core`, `supervisor`, `fingerprint`, `vault`, `network`, `control-plane`, `agent`, `cdp-gateway`.
 - **Aplicações Frontend (2 pacotes pnpm):** `apps/desktop` (Tauri + React + TypeScript) e `apps/console` (Next.js 14 App Router + TypeScript).
@@ -50,6 +51,10 @@ Toda a arquitetura especificada em `docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, nos
 | 25 | `SP-15` (+ `R2` + `R3`) | `38d9b13` | `cargo test -p cdp-gateway` (4), `cargo test -p agent` (4), `cargo test -p control-plane` (11) | CDP Gateway com token efêmero de uso único (`R-SEC-15`), fronteira manual/automação (`R-MAN-01..04`), agente remoto PULL sem porta aberta (`R-SEC-08`), release train 10/50/100 com gate `R-PAR-07` e custo medido (`R-COST-01`) |
 | 26 | `SP-16` | `e0bc5e4` | `cargo test -p core --lib` (23 passed) | Sub-plano `ALT-002`: sanitizador de vídeo (`R-MED-02`) e thumbnail (`R-MED-03`), perfil de exportação determinístico por canal (`R-MED-04`), nomeação pela persona (`R-MED-05`), verificação fail-closed (`R-MED-08`) e bloqueio de reuso entre canais (`R-MED-07`, `D-13`) |
 | 27 | `SP-13` | `0db2959` | `cargo test -p network` (10 passed), `cargo test -p control-plane --lib` (12 passed) | `ProxiedProvider` real, exclusividade (`R-NET-02`), JA3/JA4 (`R-NET-10`), kill switch WFP + TCP RST cobrindo `wireguard` e `socks5` com p95 <= 3s sob 15 perfis (`R-NET-15`, `R-NET-20`), probe via túnel (`R-NET-22`), circuit breaker 15 min (`R-NET-25`) e cota de banda (`R-NET-28`) |
+| 28 | `SP-18` | `332476e` | `cargo test -p core` (27 lib + 6 tests), `cargo clippy -p core --tests -- -D warnings` | Sub-plano `ALT-004`: topologia de 3 hosts (`host-01`, `host-02`, `host-03`), cohorts BR dedicados por GPU (`win11-rtx3060-br`, `win11-rtx4060-br`, `win11-rx7600-br`) e `validate_deployment_multi_host_isolation` com `hardware_shared = false` entre grupos |
+| 29 | `SP-19` | `26b9300` | `cargo test -p network` (13 lib + 1 contract), `cargo clippy -p network --tests -- -D warnings` | Sub-plano `ALT-004`: padronização `transport: wireguard` nos 3 grupos (`net-a`, `net-b`, `net-c`), sonda canônica `verify_tcpip_stack_coherence` (`TTL=128` Windows vs `64` Linux) e registro auditável do sinal residual `MSS=1380` (`R-NX-02`) |
+| 30 | `SP-20` | `8407386` | `cargo test -p network -p agent` (21 passed), `cargo clippy -p network -p agent --tests -- -D warnings` | Sub-plano `ALT-004`: `WindowsSystemWfpEngine` stateful por perfil/SID exigindo `S-1-5-18`, `services/agent/src/service.rs` (`AgentServiceRuntime` + manifesto SCM `LocalSystem`) e recusa fail-closed `SystemPrivilegeRequired` |
+| 31 | `SP-21` | `HEAD` | `cargo test --workspace` (incl. `chaos`), `cargo clippy --workspace --tests -- -D warnings`, `pnpm --filter console build`, `pnpm --filter desktop build` | Sub-plano `ALT-004`: integração E2E, `run_sp21_alt004_chaos_scenarios()` em `tests/chaos/chaos_suite.rs`, snapshots atualizados em `apps/console` e `apps/desktop` e documentação normativa (`H-012..014`, `D-AUTO-011`) |
 
 ---
 
@@ -110,14 +115,36 @@ Foram executadas 3 tentativas legítimas de alinhamento no Caminho A (`ParityHar
 - **Caminho de Identidade (`D-19`):** Mantido estritamente no **Caminho A (`fork_a`)**. Nenhuma troca autônoma para o Caminho B (`third_party_b`) foi realizada.
 
 ### 4.4 Hipóteses Registradas (`docs/hipoteses.md` — `R-EPI-03`)
-Todas as 11 hipóteses (`H-001` a `H-011`) estão documentadas em [`docs/hipoteses.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/hipoteses.md), incluindo:
+Todas as 14 hipóteses (`H-001` a `H-014`) estão documentadas em [`docs/hipoteses.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/hipoteses.md), incluindo:
 - `H-001` a `H-008` (`ALT-002`): saneamento de mídia, perfil de exportação por canal, bloqueio de reuso perceptual, distância de personas, fases de ciclo de vida (`14d/21d/7d` como ponto de partida sem evidência empírica externa), fronteira manual/automação, transporte WireGuard/SOCKS5 com sonda passiva e governança 1:1 de canal/host.
 - `H-009` (`ALT-003`): trava de paridade fail-closed (`R-PAR-07`) bloqueando perfis reais enquanto houver qualquer diferença bloqueante frente ao Chrome oficial.
 - `H-010` (`ALT-003`): proibição absoluta de fabricar cabeçalho `X-Client-Data` sintético (`D-20` / `R-PAR-03`).
 - `H-011` (`ALT-003`): manutenção do Caminho A (`fork_a`) como padrão e bloqueio de troca autônoma para o Caminho B (`D-19`), confirmado pelo resultado prático do `SP-17`.
+- `H-012` (`ALT-004` / `SP-18`): isolamento físico Multi-Host (`host-01`, `host-02`, `host-03`) eliminando `hardware_shared` entre grupos de rede sem mentir sobre GPU/SO em JS (`R-FP-02`).
+- `H-013` (`ALT-004` / `SP-19`): coerência de pilha TCP/IP (`verify_tcpip_stack_coherence`) com padronização `wireguard` nos 3 grupos (`TTL=128`, `TCP Window=64240`) e registro honesto de `MSS=1380` (`R-NX-02`).
+- `H-014` (`ALT-004` / `SP-20`): execução obrigatória do serviço `agent` sob `NT AUTHORITY\SYSTEM` (`S-1-5-18`) com tabela WFP stateful e recusa fail-closed (`SystemPrivilegeRequired`).
 
 ---
 
-## 5. Decisões Autônomas Registradas
+## 5. ALT-004 — Mitigação de Correlação de Hardware Multi-Host, Coerência TCP/IP WireGuard e Serviço Windows `NT AUTHORITY\SYSTEM`
 
-Todas as 10 decisões autônomas (`D-AUTO-001` a `D-AUTO-010`) estão documentadas com contexto, alternativas descartadas, impacto e procedimento de reversão em [`docs/DECISOES-AUTONOMAS.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/DECISOES-AUTONOMAS.md).
+### 5.1 Resumo Executivo das 3 Mitigações (`SP-18` a `SP-21`)
+1. **Mitigação 1 — Isolamento Físico Multi-Host e Descorrelação de Hardware (`SP-18`, commit `332476e`):**
+   - `config/deployment.yaml` expandido para 3 hosts físicos (`host-01`, `host-02`, `host-03`) com alocação estrita 1:1 por grupo (`net-a -> host-01`, `net-b -> host-02`, `net-c -> host-03`).
+   - Provisionados 3 cohorts brasileiros com GPUs físicas reais distintas (`cohorts/win11-rtx3060-br.json` em `host-01`, `cohorts/win11-rtx4060-br.json` em `host-02`, `cohorts/win11-rx7600-br.json` em `host-03`), respeitando integralmente `R-FP-02` (proibição de falsificar GPU/SO em JavaScript).
+   - Implementados `evaluate_network_group_hardware_isolation` e `validate_deployment_multi_host_isolation` em `crates/core/src/cohort.rs` com `HardwareIsolationPolicy::RequireZeroHardwareShareAcrossGroups`, garantindo `hardware_shared_with_other_group = false` entre todos os grupos e bloqueando fail-closed (`CohortError::HardwareSharingAcrossGroupsForbidden`) qualquer tentativa de compartilhar host.
+2. **Mitigação 2 — Coerência de Pilha TCP/IP Passiva e Padronização WireGuard (`SP-19`, commit `26b9300`):**
+   - Grupo `net-c` migrado de `socks5` para `wireguard` em `config/deployment.yaml` (`D-12`), garantindo que todos os 3 grupos (`net-a`, `net-b`, `net-c`) preservem a pilha TCP/IP nativa do kernel Windows 11 do host (`TTL=128`, `TCP Window=64240`).
+   - Implementada a sonda canônica `verify_tcpip_stack_coherence` em `crates/network/src/traffic.rs` (reexportada em `crates/network/src/probe.rs`), que reprova contradições de SO/TTL/Window típicas de proxies `socks5` em Linux (`TTL <= 64`, `Window = 29200` mesmo quando o proxy tenta mascarar a string de SO) e registra honestamente o sinal residual legítimo de redução de MSS do túnel WireGuard (`observed_mss = 1380` vs `1460` Ethernet, `R-NX-02`).
+3. **Mitigação 3 — Serviço Windows `NT AUTHORITY\SYSTEM` (`S-1-5-18`) e Motor WFP Stateful Fail-Closed (`SP-20`, commit `8407386`):**
+   - `WindowsSystemWfpEngine` em `crates/network/src/wfp.rs` evoluído com tabela stateful thread-safe de filtros por perfil/SID nas camadas `AleAuthConnectV4` e `AleAuthConnectV6`, exigindo o SID `S-1-5-18` (`NT AUTHORITY\SYSTEM`) em toda operação (`install_interface_binding`, `remove_profile_filters`, `evaluate_connect`).
+   - Criado `services/agent/src/service.rs` com `AgentServiceRuntime`, `WindowsServiceConfig` e gerador/validador de manifesto para o Service Control Manager (`sc.exe create AntidetectAgent obj= "LocalSystem" start= auto`, DACL restrita `SY`/`BA` e `InboundPorts = 0` conforme `R-SEC-08`), bloqueando de forma fail-closed (`SystemPrivilegeRequired`) qualquer tentativa de abrir perfil sob usuário comum.
+4. **Integração Ponta a Ponta, Suíte de Caos/Estresse e Interfaces (`SP-21`, commit `HEAD`):**
+   - Integrados os 3 cenários de caos da `ALT-004` (`run_sp21_alt004_chaos_scenarios()`) e o teste E2E `test_sp21_alt004_end_to_end_chaos_multi_host_wireguard_and_system_privilege_fail_closed` em `tests/chaos/chaos_suite.rs`.
+   - Atualizados `apps/console/lib/api.ts` e `apps/desktop/src/routes/index.tsx` para refletirem os 3 hosts físicos (`host-01` RTX 3060, `host-02` RTX 4060, `host-03` AMD RX 7600) e os 3 `egressProbes` (`net-a`, `net-b`, `net-c`) em `wireguard` com `passiveTcpOsMatch: true` e `mssResidualDocumented: true`.
+
+---
+
+## 6. Decisões Autônomas Registradas
+
+Todas as 11 decisões autônomas (`D-AUTO-001` a `D-AUTO-011`) estão documentadas com contexto, alternativas descartadas, impacto e procedimento de reversão em [`docs/DECISOES-AUTONOMAS.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/DECISOES-AUTONOMAS.md).
