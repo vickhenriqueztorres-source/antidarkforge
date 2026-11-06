@@ -1,8 +1,9 @@
-//! Camada de domínio central: modo de operação, lock por heartbeat, alocação de perfil e telemetria.
+//! Camada de domínio central: modo de operação, lock por heartbeat, alocação de perfil, banco e telemetria.
 
 #[doc(hidden)]
 pub use ::core::*;
 
+pub mod db;
 pub mod lock;
 pub mod mode;
 pub mod profile;

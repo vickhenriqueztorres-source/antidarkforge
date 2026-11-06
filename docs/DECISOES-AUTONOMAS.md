@@ -50,5 +50,14 @@ Registro de decisões tomadas autonomamente durante a execução dos sub-planos,
 - Impacto se estiver errado: baixo
 - Como reverter: Ajustar caminhos de módulos no `Cargo.toml` ou criar reexports se necessário.
 
+## D-AUTO-007 — Ausência de tabelas `users` e `roles` na §10 da Arquitetura
+- Sub-plano: SP-03
+- Situação: O SP-04 menciona na tabela de pré-requisitos "Tabelas `users`, `roles`, `audit_events` existem", porém o SP-03 determina de forma taxativa: "§10: Todas as tabelas, colunas e índices declarados. Nenhuma a mais, nenhuma a menos" e "Não crie tabela que não esteja na §10". A §10 de `ARQUITETURA-ANTIDETECT-YOUTUBE.md` define exatamente 15 tabelas e não inclui `users` nem `roles`.
+- Decisão: Seguir estritamente a §10 da arquitetura e a restrição do SP-03, criando apenas as 15 tabelas especificadas na §10 (mais suas partições e a view `v_network_bypass`), e representar identidadede/papéis (`admin`, `operator`, `viewer`) e escopo de perfis nas claims assinadas do JWT no SP-04.
+- Alternativas descartadas: Criar tabelas `users` e `roles` no SP-03 (violaria frontalmente a regra "Não crie tabela que não esteja na §10. Nenhuma a mais, nenhuma a menos" do SP-03).
+- Impacto se estiver errado: baixo
+- Como reverter: Adicionar migration complementar com tabelas `users` e `roles` caso o escopo da §10 seja revisado.
+
+
 
 

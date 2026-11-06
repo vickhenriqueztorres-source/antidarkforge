@@ -1,0 +1,347 @@
+//! Testes de integração de constraints, particionamento e regras de negócio do banco (SP-03).
+
+use core::db::{
+    append_audit_event, create_pool, default_database_url, health_check, rebuild_traffic_daily,
+    run_migrations, verify_audit_chain,
+};
+use serde_json::json;
+use sqlx::Row;
+use uuid::Uuid;
+
+#[tokio::test]
+async fn test_sp03_schema_constraints_and_business_rules() {
+    let db_url = default_database_url();
+    let pool = create_pool(&db_url, 5)
+        .await
+        .expect("Deve conectar ao PostgreSQL");
+
+    run_migrations(&pool)
+        .await
+        .expect("Migrations devem rodar sem erro");
+    health_check(&pool)
+        .await
+        .expect("Health check do banco deve passar");
+
+    // Limpa dados anteriores para execução determinística do teste
+    sqlx::query(
+        "TRUNCATE TABLE
+            audit_events,
+            allowlist_entries,
+            rtt_samples,
+            traffic_daily,
+            network_events,
+            bandwidth_usage,
+            runs,
+            fingerprint_drift_plan,
+            fingerprints,
+            profiles,
+            proxies,
+            builds,
+            cohorts,
+            host_interfaces,
+            hosts
+         RESTART IDENTITY CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .expect("Truncate deve funcionar");
+
+    // 1. Verifica que todas as 15 tabelas da §10 e a view v_network_bypass existem
+    let expected_tables = [
+        "hosts",
+        "host_interfaces",
+        "cohorts",
+        "builds",
+        "profiles",
+        "fingerprints",
+        "fingerprint_drift_plan",
+        "proxies",
+        "runs",
+        "bandwidth_usage",
+        "network_events",
+        "traffic_daily",
+        "rtt_samples",
+        "allowlist_entries",
+        "audit_events",
+    ];
+    for table_name in expected_tables {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM information_schema.tables
+               WHERE table_schema = 'public' AND table_name = $1
+             )",
+        )
+        .bind(table_name)
+        .fetch_one(&pool)
+        .await
+        .expect("Consulta information_schema deve funcionar");
+        assert!(exists, "Tabela obrigatória da §10 ausente: {table_name}");
+    }
+
+    // 2. Verifica que TODA FK possui ON DELETE explícito (nenhuma FK com 'a' = NO ACTION default)
+    let implicit_fk_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM pg_constraint c
+         JOIN pg_namespace n ON n.oid = c.connamespace
+         WHERE n.nspname = 'public'
+           AND c.contype = 'f'
+           AND c.confdeltype = 'a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Consulta de FKs deve funcionar");
+    assert_eq!(
+        implicit_fk_count, 0,
+        "Todas as FKs devem ter ON DELETE explícito (RESTRICT, CASCADE ou SET NULL)"
+    );
+
+    // 3. Verifica que network_events é particionada por RANGE (mês)
+    let part_strat: String = sqlx::query_scalar(
+        "SELECT pt.partstrat::text
+         FROM pg_partitioned_table pt
+         JOIN pg_class c ON c.oid = pt.partrelid
+         WHERE c.relname = 'network_events'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("network_events deve estar em pg_partitioned_table");
+    assert_eq!(part_strat, "r");
+
+    // 4. R-SEC-01: profiles.interface_id obrigatório quando o host tem >1 interface ativa
+    let host_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO hosts (id, label, os_template, gpu_renderer, driver_version, fonts_profile, timezone, locale, display_scale)
+         VALUES ($1, 'host-01', 'win11-23h2', 'Intel UHD 630', '31.0.101', 'win11-base', 'America/Sao_Paulo', 'pt-BR', 1.25)",
+    )
+    .bind(host_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir host");
+
+    let cohort_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO cohorts (id, host_id, build_channel, max_profiles)
+         VALUES ($1, $2, 'stable-N', 15)",
+    )
+    .bind(cohort_id)
+    .bind(host_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir cohort");
+
+    let build_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO builds (id, channel, chromium_version, patch_set, integrity_budget, binary_sha256, status)
+         VALUES ($1, 'stable-N', '130.0.6723.58', 'v3-nav-screen', 'low', 'abc123sha256', 'active')",
+    )
+    .bind(build_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir build");
+
+    let iface1_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO host_interfaces (id, host_id, name, kind, status)
+         VALUES ($1, $2, 'Ethernet 1', 'ethernet', 'up')",
+    )
+    .bind(iface1_id)
+    .bind(host_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir interface 1");
+
+    // Com apenas 1 interface ativa, interface_id NULL é permitido
+    let prof_single_iface = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status)
+         VALUES ($1, 'prof-single', $2, $3, $4, $5, NULL, 'direct', 'D:\\profiles\\prof-single', 'created')",
+    )
+    .bind(prof_single_iface)
+    .bind(cohort_id)
+    .bind(build_id)
+    .bind(vec![1u8, 2, 3, 4])
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .expect("Com 1 interface ativa, interface_id NULL deve ser aceito");
+
+    // Adiciona 2ª interface ativa no mesmo host
+    let iface2_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO host_interfaces (id, host_id, name, kind, status)
+         VALUES ($1, $2, 'Wi-Fi', 'wifi', 'up')",
+    )
+    .bind(iface2_id)
+    .bind(host_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir interface 2");
+
+    // Agora o host tem 2 interfaces ativas: inserir perfil sem interface_id DEVE falhar (R-SEC-01)
+    let prof_missing_iface = Uuid::new_v4();
+    let missing_iface_res = sqlx::query(
+        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status)
+         VALUES ($1, 'prof-missing-iface', $2, $3, $4, $5, NULL, 'direct', 'D:\\profiles\\prof-missing', 'created')",
+    )
+    .bind(prof_missing_iface)
+    .bind(cohort_id)
+    .bind(build_id)
+    .bind(vec![1u8, 2, 3, 4])
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await;
+    assert!(
+        missing_iface_res.is_err(),
+        "R-SEC-01: profiles.interface_id deve ser obrigatório quando o host tem >1 interface ativa"
+    );
+
+    // Com interface_id preenchido, a inserção funciona
+    let prof_valid_iface = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status)
+         VALUES ($1, 'prof-valid-iface', $2, $3, $4, $5, $6, 'direct', 'D:\\profiles\\prof-valid', 'created')",
+    )
+    .bind(prof_valid_iface)
+    .bind(cohort_id)
+    .bind(build_id)
+    .bind(vec![5u8, 6, 7, 8])
+    .bind(Uuid::new_v4())
+    .bind(iface1_id)
+    .execute(&pool)
+    .await
+    .expect("Com interface_id válido deve inserir");
+
+    // 5. R-SEC-02: allowlist_entries.mode = 'enforce' exige approved_by não nulo
+    let bad_allowlist = sqlx::query(
+        "INSERT INTO allowlist_entries (id, cohort_id, domain, mode, approved_by)
+         VALUES ($1, $2, 'youtube.com', 'enforce', NULL)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(cohort_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_allowlist.is_err(),
+        "R-SEC-02: allowlist em modo enforce sem approved_by deve ser rejeitada"
+    );
+
+    sqlx::query(
+        "INSERT INTO allowlist_entries (id, cohort_id, domain, mode, approved_by, approved_at)
+         VALUES ($1, $2, 'youtube.com', 'enforce', 'sec-ops', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(cohort_id)
+    .execute(&pool)
+    .await
+    .expect("Allowlist em modo enforce com approved_by deve ser aceita");
+
+    // 6. R-SEC-03 e R-SEC-05: View v_network_bypass (run_id IS NULL) e reconstrução de traffic_daily
+    let run_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO runs (id, profile_id, build_id, agent_id, pid, fingerprint_checksum)
+         VALUES ($1, $2, $3, 'agent-01', 4100, 'chk-001')",
+    )
+    .bind(run_id)
+    .bind(prof_valid_iface)
+    .bind(build_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir run");
+
+    // Evento normal (com run_id)
+    sqlx::query(
+        "INSERT INTO network_events (at, run_id, profile_id, pid, domain, port, protocol, bytes_up, bytes_down, decision)
+         VALUES ('2026-11-06T12:00:00Z', $1, $2, 4100, 'studio.youtube.com', 443, 'tcp', 1200, 4800, 'allowed')",
+    )
+    .bind(run_id)
+    .bind(prof_valid_iface)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir network_event rastreado");
+
+    // Evento de bypass (run_id IS NULL)
+    sqlx::query(
+        "INSERT INTO network_events (at, run_id, profile_id, pid, domain, port, protocol, bytes_up, bytes_down, decision)
+         VALUES ('2026-11-06T12:05:00Z', NULL, $1, 9999, 'clients2.google.com', 443, 'tcp', 300, 700, 'blocked')",
+    )
+    .bind(prof_valid_iface)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir network_event de bypass");
+
+    let bypass_rows = sqlx::query("SELECT pid, domain FROM v_network_bypass")
+        .fetch_all(&pool)
+        .await
+        .expect("Consulta em v_network_bypass deve funcionar");
+    assert_eq!(bypass_rows.len(), 1);
+    let bypass_pid: i32 = bypass_rows[0].try_get("pid").unwrap();
+    assert_eq!(bypass_pid, 9999);
+
+    // Reconstrói traffic_daily a partir de network_events (R-SEC-05)
+    let rebuilt_rows = rebuild_traffic_daily(&pool)
+        .await
+        .expect("Reconstrução de traffic_daily deve funcionar");
+    assert_eq!(rebuilt_rows, 1);
+
+    let daily_row = sqlx::query(
+        "SELECT bytes_up, bytes_down FROM traffic_daily WHERE profile_id = $1",
+    )
+    .bind(prof_valid_iface)
+    .fetch_one(&pool)
+    .await
+    .expect("Linha reconstruída em traffic_daily deve existir");
+    let total_up: i64 = daily_row.try_get("bytes_up").unwrap();
+    let total_down: i64 = daily_row.try_get("bytes_down").unwrap();
+    assert_eq!(total_up, 1500);
+    assert_eq!(total_down, 5500);
+
+    // 7. R-SEC-04: audit_events.hash encadeia o hash anterior
+    let (_, hash1) = append_audit_event(
+        &pool,
+        "system",
+        "profile.create",
+        Some(prof_valid_iface),
+        &json!({"status": "created"}),
+    )
+    .await
+    .expect("Primeiro audit_event deve ser inserido");
+
+    // Tentativa de inserir segundo evento com prev_hash incorreto deve ser rejeitada pelo CHECK constraint
+    let invalid_chain = sqlx::query(
+        "INSERT INTO audit_events (actor, action, profile_id, detail, prev_hash, hash)
+         VALUES ('attacker', 'profile.tamper', $1, '{}'::jsonb, 'hash-falso', 'hash-2')",
+    )
+    .bind(prof_valid_iface)
+    .execute(&pool)
+    .await;
+    assert!(
+        invalid_chain.is_err(),
+        "R-SEC-04: audit_events deve rejeitar prev_hash que não encadeia o hash anterior"
+    );
+
+    let (_, hash2) = append_audit_event(
+        &pool,
+        "operator-1",
+        "run.start",
+        Some(prof_valid_iface),
+        &json!({"run_id": run_id}),
+    )
+    .await
+    .expect("Segundo audit_event válido deve ser inserido");
+    assert_ne!(hash1, hash2);
+
+    let verified_count = verify_audit_chain(&pool)
+        .await
+        .expect("Cadeia de auditoria deve ser íntegra");
+    assert_eq!(verified_count, 2);
+
+    // 8. Deletar um profile com runs associados falha conforme ON DELETE RESTRICT em runs.profile_id
+    let delete_with_runs = sqlx::query("DELETE FROM profiles WHERE id = $1")
+        .bind(prof_valid_iface)
+        .execute(&pool)
+        .await;
+    assert!(
+        delete_with_runs.is_err(),
+        "Deletar profile com runs associados deve falhar por ON DELETE RESTRICT"
+    );
+}
