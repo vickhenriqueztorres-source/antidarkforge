@@ -1,0 +1,358 @@
+openapi: 3.0.3
+info:
+  title: Antidetect Control Plane API
+  version: 0.1.0
+  description: >-
+    API central do Control Plane com autenticação JWT, autorização RBAC
+    (admin, operator, viewer), idempotência escopada por usuário e auditoria
+    encadeada com ancoragem externa.
+servers:
+  - url: http://127.0.0.1:8080
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Chave de idempotência escopada por usuário com TTL (R-INT-01, R-INT-02).
+  schemas:
+    CohortDto:
+      type: object
+      required:
+        - cohort_id
+        - name
+        - os_version
+        - gpu_vendor
+        - gpu_model
+        - gpu_driver
+        - locale
+        - min_build
+        - max_build
+      properties:
+        cohort_id:
+          type: string
+        name:
+          type: string
+        os_version:
+          type: string
+        gpu_vendor:
+          type: string
+        gpu_model:
+          type: string
+        gpu_driver:
+          type: string
+        locale:
+          type: string
+        min_build:
+          type: string
+        max_build:
+          type: string
+    CreateHostRequest:
+      type: object
+      required:
+        - hostname
+        - agent_version
+        - active_interfaces
+        - max_profiles
+      properties:
+        host_id:
+          type: string
+          format: uuid
+        hostname:
+          type: string
+        agent_version:
+          type: string
+        active_interfaces:
+          type: integer
+        max_profiles:
+          type: integer
+    CreateProfileRequest:
+      type: object
+      required:
+        - host_id
+        - cohort_id
+        - channel
+      properties:
+        profile_id:
+          type: string
+          format: uuid
+        host_id:
+          type: string
+          format: uuid
+        interface_id:
+          type: string
+          format: uuid
+          nullable: true
+        cohort_id:
+          type: string
+        channel:
+          type: string
+          enum: [consumption, production, reference]
+    StartRunRequest:
+      type: object
+      required:
+        - profile_id
+        - host_id
+        - build_id
+        - egress_ip
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        profile_id:
+          type: string
+          format: uuid
+        host_id:
+          type: string
+          format: uuid
+        build_id:
+          type: string
+        egress_ip:
+          type: string
+paths:
+  /health:
+    get:
+      summary: Health check público do Control Plane
+      security: []
+      responses:
+        "200":
+          description: Serviço operacional
+  /cohorts:
+    get:
+      summary: Lista cohorts cadastrados
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Lista de cohorts
+    post:
+      summary: Cria um novo cohort (requer operator ou admin)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CohortDto"
+      responses:
+        "201":
+          description: Cohort criado
+        "403":
+          description: Papel sem permissão de escrita (R-SEC-10)
+  /hosts:
+    get:
+      summary: Lista hosts registrados
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Lista de hosts
+    post:
+      summary: Registra um novo host (requer operator ou admin)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateHostRequest"
+      responses:
+        "201":
+          description: Host criado
+        "403":
+          description: Papel sem permissão de escrita (R-SEC-10)
+  /hosts/{host_id}/interfaces:
+    post:
+      summary: Registra interface de rede em um host (requer operator ou admin)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: host_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: Interface registrada
+        "403":
+          description: Papel sem permissão de escrita
+  /profiles:
+    post:
+      summary: Cria um perfil (requer operator ou admin)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProfileRequest"
+      responses:
+        "201":
+          description: Perfil criado
+        "403":
+          description: Papel sem permissão de escrita ou sem acesso ao profile_id
+  /profiles/{profile_id}:
+    get:
+      summary: Consulta um perfil específico (verifica acesso ao profile_id)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: profile_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Dados do perfil
+        "403":
+          description: Sem acesso ao profile_id
+    delete:
+      summary: Remove um perfil (requer operator ou admin e acesso ao profile_id)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: profile_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Perfil removido
+        "403":
+          description: Sem permissão de escrita ou acesso ao profile_id
+  /profiles/{profile_id}/state:
+    put:
+      summary: Atualiza o estado do perfil (requer operator ou admin e acesso ao profile_id)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: profile_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Estado atualizado
+        "403":
+          description: Sem permissão de escrita ou acesso ao profile_id
+  /runs:
+    post:
+      summary: Inicia um run de perfil e emite token vinculado ao run (R-SEC-15)
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartRunRequest"
+      responses:
+        "201":
+          description: Run iniciado
+        "403":
+          description: Sem permissão de escrita ou acesso ao profile_id
+  /runs/{run_id}:
+    get:
+      summary: Consulta um run verificando acesso ao profile_id associado
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Dados do run
+        "403":
+          description: Sem acesso ao profile_id
+  /runs/{run_id}/end:
+    post:
+      summary: Encerra o run e expira tokens vinculados a ele (R-SEC-15)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Run encerrado
+        "403":
+          description: Sem permissão de escrita ou acesso ao profile_id
+  /network/events:
+    get:
+      summary: Consulta eventos de auditoria de rede do perfil (omite domain de logs conforme R-SEC-16)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: profile_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Lista de eventos de rede
+        "403":
+          description: Sem acesso ao profile_id
+  /network/bypass:
+    get:
+      summary: Consulta eventos de bypass de rede (v_network_bypass) do perfil
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: profile_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Lista de eventos de bypass
+        "403":
+          description: Sem acesso ao profile_id
+  /audit/verify:
+    get:
+      summary: Verifica cadeia interna de auditoria e compara com a âncora externa (R-SEC-12)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Relatório de integridade da auditoria

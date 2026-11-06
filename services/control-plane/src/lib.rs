@@ -1,0 +1,659 @@
+pub mod audit;
+pub mod auth;
+pub mod idempotency;
+pub mod rbac;
+pub mod routes;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use sqlx::PgPool;
+
+use crate::audit::{ExternalAuditAnchor, MemoryAuditAnchor};
+use crate::auth::{require_auth, JwtSecret};
+use crate::idempotency::{idempotency_middleware, IdempotencyStore};
+
+/// Estado compartilhado do servidor Control Plane.
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub jwt_secret: JwtSecret,
+    pub idempotency: IdempotencyStore,
+    pub audit_anchor: Arc<dyn ExternalAuditAnchor>,
+}
+
+impl AppState {
+    /// Cria o estado do Control Plane com âncora externa em memória e TTL padrão de idempotência.
+    pub fn new(pool: PgPool, jwt_secret: JwtSecret) -> Self {
+        Self {
+            pool,
+            jwt_secret,
+            idempotency: IdempotencyStore::new(Duration::from_secs(3600)),
+            audit_anchor: Arc::new(MemoryAuditAnchor::new()),
+        }
+    }
+}
+
+/// Endpoint público de health check (`GET /health`).
+async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    match antidetect_core::db::health_check(&state.pool).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ok" })),
+        ),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "unhealthy", "error": e.to_string() })),
+        ),
+    }
+}
+
+/// Constrói o roteador Axum completo do Control Plane com middlewares de autenticação e idempotência.
+pub fn build_router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route(
+            "/cohorts",
+            post(routes::cohorts::create_cohort).get(routes::cohorts::list_cohorts),
+        )
+        .route(
+            "/hosts",
+            post(routes::hosts::create_host).get(routes::hosts::list_hosts),
+        )
+        .route(
+            "/hosts/:host_id/interfaces",
+            post(routes::hosts::create_host_interface),
+        )
+        .route("/profiles", post(routes::profiles::create_profile))
+        .route(
+            "/profiles/:profile_id",
+            get(routes::profiles::get_profile).delete(routes::profiles::delete_profile),
+        )
+        .route(
+            "/profiles/:profile_id/state",
+            put(routes::profiles::update_profile_state),
+        )
+        .route("/runs", post(routes::runs::start_run))
+        .route("/runs/:run_id", get(routes::runs::get_run))
+        .route("/runs/:run_id/end", post(routes::runs::end_run))
+        .route("/network/events", get(routes::network::list_network_events))
+        .route("/network/bypass", get(routes::network::list_network_bypass))
+        .route("/audit/verify", get(routes::network::verify_audit_endpoint))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            idempotency_middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .route("/health", get(health_handler))
+        .merge(protected)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
+    use chrono::{Duration as ChronoDuration, Utc};
+    use tower::Service;
+    use uuid::Uuid;
+
+    use crate::auth::{encode_jwt, AuthError, Claims};
+    use crate::rbac::Role;
+    use crate::routes::network::NetworkEventDto;
+
+    fn test_db_url() -> String {
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://antidetect:antidetect_dev@127.0.0.1:5433/antidetect".to_string()
+        })
+    }
+
+    async fn call_app(app: &mut Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = app.call(req).await.expect("chamada ao router falhou");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("leitura do body falhou");
+        if bytes.is_empty() {
+            (status, serde_json::Value::Null)
+        } else {
+            let val = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, val)
+        }
+    }
+
+    #[test]
+    fn test_service_refuses_boot_without_jwt_secret() {
+        std::env::remove_var("JWT_SECRET");
+        let res = JwtSecret::from_env();
+        assert!(matches!(res, Err(AuthError::MissingJwtSecret)));
+
+        let empty_res = JwtSecret::from_str_checked("   ");
+        assert!(matches!(empty_res, Err(AuthError::MissingJwtSecret)));
+    }
+
+    #[test]
+    fn test_openapi_yaml_is_valid() {
+        let content = std::fs::read_to_string("../../openapi.yaml")
+            .expect("openapi.yaml deve existir na raiz do repositório");
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&content).expect("openapi.yaml deve ser YAML válido");
+
+        assert_eq!(parsed["openapi"].as_str(), Some("3.0.3"));
+        let paths = parsed["paths"]
+            .as_mapping()
+            .expect("paths deve ser um mapeamento");
+        for expected in [
+            "/health",
+            "/cohorts",
+            "/hosts",
+            "/hosts/{host_id}/interfaces",
+            "/profiles",
+            "/profiles/{profile_id}",
+            "/profiles/{profile_id}/state",
+            "/runs",
+            "/runs/{run_id}",
+            "/runs/{run_id}/end",
+            "/network/events",
+            "/network/bypass",
+            "/audit/verify",
+        ] {
+            assert!(
+                paths.contains_key(serde_yaml::Value::String(expected.to_string())),
+                "openapi.yaml deve documentar o path {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r_sec_16_network_event_domain_never_leaks_in_debug_or_logs() {
+        let dto = NetworkEventDto {
+            id: 1,
+            at: Utc::now(),
+            run_id: Some(Uuid::new_v4()),
+            profile_id: Some(Uuid::new_v4()),
+            pid: Some(4321),
+            domain: Some("secret-domain-never-in-logs.youtube.com".to_string()),
+            remote_ip: Some("142.250.190.46".to_string()),
+            port: Some(443),
+            protocol: Some("tcp".to_string()),
+            bytes_up: 512,
+            bytes_down: 2048,
+            duration_ms: Some(15),
+            decision: "allowed".to_string(),
+            rule_id: Some("r1".to_string()),
+        };
+        let formatted = format!("{dto:?}");
+        assert!(
+            !formatted.contains("secret-domain-never-in-logs.youtube.com"),
+            "R-SEC-16 violado: domain apareceu na formatação de log/debug"
+        );
+        assert!(formatted.contains("REDACTED_R_SEC_16"));
+    }
+
+    #[tokio::test]
+    async fn test_sp04_api_rbac_idempotency_audit_and_run_token_expiration() {
+        let pool = antidetect_core::db::create_pool(&test_db_url(), 5)
+            .await
+            .expect("conexão com postgres");
+        antidetect_core::db::run_migrations(&pool)
+            .await
+            .expect("migrations executadas");
+
+        // Limpa audit_events para iniciar cadeia limpa neste teste integrado
+        sqlx::query("DELETE FROM audit_events")
+            .execute(&pool)
+            .await
+            .expect("limpeza inicial de audit_events");
+
+        // Garante que existe uma build para criar perfil e iniciar run
+        let build_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO builds (id, channel, chromium_version, patch_set, integrity_budget, binary_sha256, status)
+             VALUES ($1, 'stable-N', $2, 'fork-a-2mod', 'v3.0', 'deadbeef', 'stable')",
+        )
+        .bind(build_id)
+        .bind(format!("124.0.{}", &build_id.to_string()[..6]))
+        .execute(&pool)
+        .await
+        .expect("build base inserida");
+
+        let secret = JwtSecret::from_str_checked("sp04-super-secret-key-from-env-fixture")
+            .expect("segredo válido");
+        let state = AppState::new(pool.clone(), secret.clone());
+        let mut app = build_router(state.clone());
+
+        // 1. Health check público funciona sem token; rota protegida sem token retorna 401
+        let (status, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/hosts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Tokens para viewer, operator e admin
+        let exp = (Utc::now() + ChronoDuration::hours(2)).timestamp();
+        let viewer_token = encode_jwt(
+            &Claims {
+                sub: "viewer-user".to_string(),
+                role: Role::Viewer,
+                exp,
+                run_id: None,
+                allowed_profiles: None,
+            },
+            &secret,
+        )
+        .unwrap();
+
+        let authorized_profile_id = Uuid::new_v4();
+        let unauthorized_profile_id = Uuid::new_v4();
+
+        let operator_token = encode_jwt(
+            &Claims {
+                sub: "operator-user".to_string(),
+                role: Role::Operator,
+                exp,
+                run_id: None,
+                allowed_profiles: Some(vec![authorized_profile_id]),
+            },
+            &secret,
+        )
+        .unwrap();
+
+        let admin_token = encode_jwt(
+            &Claims {
+                sub: "admin-user".to_string(),
+                role: Role::Admin,
+                exp,
+                run_id: None,
+                allowed_profiles: None,
+            },
+            &secret,
+        )
+        .unwrap();
+
+        // 2. R-SEC-10: viewer recebe 403 em TODA rota de escrita
+        for (method, uri, body_json) in [
+            (
+                Method::POST,
+                "/hosts",
+                serde_json::json!({
+                    "label": "viewer-host",
+                    "os_template": "Win11-23H2",
+                    "gpu_renderer": "ANGLE (NVIDIA RTX 3060)",
+                    "driver_version": "31.0.15.4633",
+                    "fonts_profile": "win11-default",
+                    "timezone": "America/Sao_Paulo",
+                    "locale": "pt-BR",
+                    "display_scale": 1.0
+                }),
+            ),
+            (
+                Method::POST,
+                "/cohorts",
+                serde_json::json!({
+                    "host_id": Uuid::new_v4(),
+                    "build_channel": "stable-N",
+                    "max_profiles": 10
+                }),
+            ),
+            (
+                Method::POST,
+                "/profiles",
+                serde_json::json!({
+                    "name": "viewer-profile",
+                    "cohort_id": Uuid::new_v4(),
+                    "build_id": build_id,
+                    "fingerprint_id": Uuid::new_v4(),
+                    "network_mode": "direct",
+                    "data_dir": "D:/profiles/viewer",
+                    "status": "ready"
+                }),
+            ),
+        ] {
+            let (st, _) = call_app(
+                &mut app,
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {viewer_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_json.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "viewer deve receber 403 em {uri}");
+        }
+
+        // 3. R-INT-01 e R-INT-02: repetir POST com a mesma chave devolve a mesma resposta sem duplicar
+        let host_id = Uuid::new_v4();
+        let create_host_body = serde_json::json!({
+            "id": host_id,
+            "label": "sp04-host-01",
+            "os_template": "Win11-23H2",
+            "gpu_renderer": "ANGLE (NVIDIA RTX 3060)",
+            "driver_version": "31.0.15.4633",
+            "fonts_profile": "win11-default",
+            "timezone": "America/Sao_Paulo",
+            "locale": "pt-BR",
+            "display_scale": 1.0
+        });
+
+        let (st1, resp1) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/hosts")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", "idem-host-001")
+                .body(Body::from(create_host_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::CREATED);
+
+        // Segunda chamada com a mesma chave devolve exatamente a mesma resposta sem tocar no banco
+        let duplicate_attempt = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "label": "sp04-host-dup",
+            "os_template": "Win11-23H2",
+            "gpu_renderer": "ANGLE (NVIDIA RTX 3060)",
+            "driver_version": "31.0.15.4633",
+            "fonts_profile": "win11-default",
+            "timezone": "America/Sao_Paulo",
+            "locale": "pt-BR",
+            "display_scale": 1.0
+        });
+        let (st2, resp2) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/hosts")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", "idem-host-001")
+                .body(Body::from(duplicate_attempt.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::CREATED);
+        assert_eq!(resp1, resp2, "R-INT-01: resposta deve ser idêntica");
+
+        let host_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM hosts WHERE id = $1")
+            .bind(host_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(host_count.0, 1);
+
+        // Cria cohort
+        let cohort_id = Uuid::new_v4();
+        let (st_cohort, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/cohorts")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": cohort_id,
+                        "host_id": host_id,
+                        "build_channel": "stable-N",
+                        "max_profiles": 10
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cohort, StatusCode::CREATED);
+
+        // 4. Verificação de acesso por profile_id: operator só pode criar/ler authorized_profile_id
+        let (st_unauth_create, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/profiles")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": unauthorized_profile_id,
+                        "name": "unauth-prof",
+                        "cohort_id": cohort_id,
+                        "build_id": build_id,
+                        "fingerprint_id": Uuid::new_v4(),
+                        "network_mode": "direct",
+                        "data_dir": format!("D:/profiles/{unauthorized_profile_id}"),
+                        "status": "ready"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_unauth_create,
+            StatusCode::FORBIDDEN,
+            "operator não pode criar perfil fora do seu escopo"
+        );
+
+        let (st_auth_create, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/profiles")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": authorized_profile_id,
+                        "name": "auth-prof",
+                        "cohort_id": cohort_id,
+                        "build_id": build_id,
+                        "fingerprint_id": Uuid::new_v4(),
+                        "network_mode": "direct",
+                        "data_dir": format!("D:/profiles/{authorized_profile_id}"),
+                        "status": "ready"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_auth_create, StatusCode::CREATED);
+
+        // Consulta a profile_id não autorizado retorna 403 em /profiles/:id e /network/events
+        let (st_unauth_get, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/profiles/{unauthorized_profile_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unauth_get, StatusCode::FORBIDDEN);
+
+        let (st_unauth_net, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/network/events?profile_id={unauthorized_profile_id}"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unauth_net, StatusCode::FORBIDDEN);
+
+        // 5. R-SEC-15: Token vinculado ao run funciona enquanto ativo e expira imediatamente ao fim do run
+        let (st_run, run_resp) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/runs")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": authorized_profile_id,
+                        "build_id": build_id,
+                        "agent_id": "agent-sp04-01",
+                        "fingerprint_checksum": "chk-sp04"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_run, StatusCode::CREATED);
+        let run_id = Uuid::parse_str(run_resp["id"].as_str().unwrap()).unwrap();
+        let run_token = run_resp["run_token"].as_str().unwrap().to_string();
+
+        // Enquanto o run está ativo, o run_token consegue consultar o perfil
+        let (st_active_tok, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/profiles/{authorized_profile_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {run_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_active_tok, StatusCode::OK);
+
+        // Encerra o run
+        let (st_end, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/runs/{run_id}/end"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "exit_code": 0, "exit_reason": "normal" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_end, StatusCode::OK);
+
+        // R-SEC-15: Agora o run_token DEVE ser rejeitado com 401 Unauthorized!
+        let (st_expired_tok, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/profiles/{authorized_profile_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {run_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_expired_tok,
+            StatusCode::UNAUTHORIZED,
+            "R-SEC-15: token vinculado ao run deve expirar imediatamente após o término do run"
+        );
+
+        // 6. R-SEC-11 e R-SEC-12: Verificação de auditoria compara com a âncora externa
+        let (st_verify, verify_resp) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/audit/verify")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_verify, StatusCode::OK);
+        assert_eq!(verify_resp["valid"].as_bool(), Some(true));
+        assert!(verify_resp["anchored_count"].as_u64().unwrap_or(0) >= 4);
+
+        // Simula um atacante que altera o último evento no banco mantendo a constraint interna satisfeita:
+        let last_row: (i64,) = sqlx::query_as(
+            "SELECT id FROM audit_events ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("UPDATE audit_events SET hash = 'tampered-hash-by-attacker' WHERE id = $1")
+            .bind(last_row.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // A verificação via âncora externa (R-SEC-12) DEVE detectar a adulteração!
+        let (st_verify_tampered, tampered_resp) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/audit/verify")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_verify_tampered, StatusCode::OK);
+        assert_eq!(
+            tampered_resp["valid"].as_bool(),
+            Some(false),
+            "R-SEC-12: adulteração de hash no banco deve ser detectada pela âncora externa"
+        );
+        assert_eq!(tampered_resp["external_anchor_valid"].as_bool(), Some(false));
+
+        // Limpa dados criados pelo teste
+        let _ = sqlx::query("DELETE FROM runs WHERE id = $1")
+            .bind(run_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM profiles WHERE id = $1")
+            .bind(authorized_profile_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM cohorts WHERE id = $1")
+            .bind(cohort_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM hosts WHERE id = $1")
+            .bind(host_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM builds WHERE id = $1")
+            .bind(build_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM audit_events")
+            .execute(&pool)
+            .await;
+    }
+}

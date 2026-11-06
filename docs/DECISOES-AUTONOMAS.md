@@ -61,3 +61,11 @@ Registro de decisões tomadas autonomamente durante a execução dos sub-planos,
 
 
 
+## D-AUTO-008 — Claims JWT de RBAC/Escopo e Âncora Externa de Auditoria
+- Sub-plano: SP-04
+- Situação: A §12 e o SP-04 exigem RBAC com papéis (`admin`, `operator`, `viewer`, `R-SEC-10`), verificação de acesso por `profile_id`, expiração de token ao fim do `run` (`R-SEC-15`) e verificação de auditoria contra âncora externa (`R-SEC-12`), sem tabelas `users`/`roles` na §10.
+- Decisão: (1) Codificar no JWT assinado via HMAC-SHA256 (`JWT_SECRET` obrigatório no boot) as claims `sub`, `role` (`admin` | `operator` | `viewer`), `exp`, `run_id: Option<Uuid>` (verificado contra `runs.ended_at` para expirar imediatamente ao fim do `run`, `R-SEC-15`) e `allowed_profiles: Option<Vec<Uuid>>` (verificado em todo endpoint que recebe `profile_id`). (2) Implementar o trait `ExternalAuditAnchor` em `services/control-plane/src/audit.rs` que grava checkpoints assinados (`event_id`, `hash`, `hmac`) fora da tabela `audit_events` e compara tanto a cadeia interna quanto a âncora externa (`R-SEC-12`).
+- Alternativas descartadas: Validar apenas a cadeia interna de hashes no Postgres (violaria `R-SEC-12`) ou validar apenas `exp` temporal sem consultar o término do `run` (violaria `R-SEC-15`).
+- Impacto se estiver errado: baixo
+- Como reverter: Substituir a implementação de `ExternalAuditAnchor` por um cliente WORM/S3 externo ou KMS sem alterar a assinatura do módulo `audit`.
+
