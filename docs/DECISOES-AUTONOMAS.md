@@ -69,3 +69,11 @@ Registro de decisões tomadas autonomamente durante a execução dos sub-planos,
 - Impacto se estiver errado: baixo
 - Como reverter: Substituir a implementação de `ExternalAuditAnchor` por um cliente WORM/S3 externo ou KMS sem alterar a assinatura do módulo `audit`.
 
+## D-AUTO-009 — Materialização dos documentos da ALT-002, SP-16 e `docs/hipoteses.md`
+- Sub-plano: ALT-002 (`SP-03-R2` em diante)
+- Situação: O prompt da `ALT-002` (`ARQ-ANTIDETECT-YT-006-ALT-002`) foi fornecido integralmente no chat referenciando `docs/ALT-002-ANTIDETECT-MAXIMO.md`, `docs/subplanos/SP-16-MIDIA.md` e `docs/hipoteses.md`, que ainda não estavam gravados no disco. Além disso, cita premissas herdadas da `ALT-001` (como grupos `net-a`, `net-b`, `net-c`, rejeição de placeholders `<...>` em `deployment.yaml`, `egress_changed`, `hardware_shared` e credenciais no Vault).
+- Decisão: Persistir `docs/ALT-002-ANTIDETECT-MAXIMO.md`, `docs/subplanos/SP-16-MIDIA.md` e `docs/hipoteses.md` no repositório e incorporar todos os requisitos tanto da `ALT-002` quanto os pontos da `ALT-001` emendados/referenciados por ela nos retrofits `SP-03-R2`, `SP-04-R2`, `SP-05-R2`, `SP-07-R2` e nos sub-planos `SP-08` a `SP-16` e `SP-13`.
+- Alternativas descartadas: Ignorar os arquivos em `docs/` (violaria o protocolo da `ALT-002` e `R-EPI-03`).
+- Impacto se estiver errado: baixo
+- Como reverter: Remover os arquivos adicionados em `docs/` caso sejam movidos para outro caminho.
+

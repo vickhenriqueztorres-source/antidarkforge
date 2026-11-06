@@ -1,4 +1,4 @@
-//! Pool de conexão PostgreSQL, execução de migrations SQLx, health check e invariantes de banco (SP-03).
+//! Pool de conexão PostgreSQL, execução de migrations SQLx, health check e invariantes de banco (SP-03 e SP-03-R2 / ALT-002).
 
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgPool, PgPoolOptions};

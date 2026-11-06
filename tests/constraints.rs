@@ -1,4 +1,4 @@
-//! Testes de integração de constraints, particionamento e regras de negócio do banco (SP-03).
+//! Testes de integração de constraints, particionamento e regras de negócio do banco (SP-03 e SP-03-R2 / ALT-002).
 
 use core::db::{
     append_audit_event, create_pool, default_database_url, health_check, rebuild_traffic_daily,
@@ -25,6 +25,11 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     // Limpa dados anteriores para execução determinística do teste
     sqlx::query(
         "TRUNCATE TABLE
+            egress_probe,
+            media_asset,
+            phase_event,
+            profile_phase,
+            persona,
             audit_events,
             allowlist_entries,
             rtt_samples,
@@ -46,7 +51,7 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     .await
     .expect("Truncate deve funcionar");
 
-    // 1. Verifica que todas as 15 tabelas da §10 e a view v_network_bypass existem
+    // 1. Verifica que todas as 15 tabelas da §10 + 5 tabelas da ALT-002 (SP-03-R2) e a view v_network_bypass existem
     let expected_tables = [
         "hosts",
         "host_interfaces",
@@ -63,6 +68,11 @@ async fn test_sp03_schema_constraints_and_business_rules() {
         "rtt_samples",
         "allowlist_entries",
         "audit_events",
+        "persona",
+        "profile_phase",
+        "phase_event",
+        "media_asset",
+        "egress_probe",
     ];
     for table_name in expected_tables {
         let exists: bool = sqlx::query_scalar(
@@ -75,7 +85,7 @@ async fn test_sp03_schema_constraints_and_business_rules() {
         .fetch_one(&pool)
         .await
         .expect("Consulta information_schema deve funcionar");
-        assert!(exists, "Tabela obrigatória da §10 ausente: {table_name}");
+        assert!(exists, "Tabela obrigatória ausente: {table_name}");
     }
 
     // 2. Verifica que TODA FK possui ON DELETE explícito (nenhuma FK com 'a' = NO ACTION default)
@@ -153,8 +163,8 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     // Com apenas 1 interface ativa, interface_id NULL é permitido
     let prof_single_iface = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status)
-         VALUES ($1, 'prof-single', $2, $3, $4, $5, NULL, 'direct', 'D:\\profiles\\prof-single', 'created')",
+        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status, channel_id)
+         VALUES ($1, 'prof-single', $2, $3, $4, $5, NULL, 'direct', 'D:\\profiles\\prof-single', 'created', 'UC_CHANNEL_0001')",
     )
     .bind(prof_single_iface)
     .bind(cohort_id)
@@ -164,6 +174,38 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     .execute(&pool)
     .await
     .expect("Com 1 interface ativa, interface_id NULL deve ser aceito");
+
+    // Verifica SP-03-R2: automation_enabled default false e host_id preenchido automaticamente pelo trigger
+    let prof_row = sqlx::query("SELECT automation_enabled, host_id FROM profiles WHERE id = $1")
+        .bind(prof_single_iface)
+        .fetch_one(&pool)
+        .await
+        .expect("Deve buscar perfil inserido");
+    let auto_enabled: bool = prof_row.try_get("automation_enabled").unwrap();
+    let recorded_host_id: Uuid = prof_row.try_get("host_id").unwrap();
+    assert!(
+        !auto_enabled,
+        "D-14 / R-MAN-01: automation_enabled deve ter default false"
+    );
+    assert_eq!(recorded_host_id, host_id);
+
+    // SP-03-R2 (R-ACC-01 / D-18): channel_id repetido DEVE ser recusado
+    let prof_dup_channel = Uuid::new_v4();
+    let dup_channel_res = sqlx::query(
+        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status, channel_id)
+         VALUES ($1, 'prof-dup-channel', $2, $3, $4, $5, NULL, 'direct', 'D:\\profiles\\prof-dup-channel', 'created', 'UC_CHANNEL_0001')",
+    )
+    .bind(prof_dup_channel)
+    .bind(cohort_id)
+    .bind(build_id)
+    .bind(vec![1u8, 2, 3, 4])
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await;
+    assert!(
+        dup_channel_res.is_err(),
+        "R-ACC-01 / D-18: channel_id repetido deve ser recusado pela constraint UNIQUE"
+    );
 
     // Adiciona 2ª interface ativa no mesmo host
     let iface2_id = Uuid::new_v4();
@@ -198,8 +240,8 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     // Com interface_id preenchido, a inserção funciona
     let prof_valid_iface = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status)
-         VALUES ($1, 'prof-valid-iface', $2, $3, $4, $5, $6, 'direct', 'D:\\profiles\\prof-valid', 'created')",
+        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status, channel_id)
+         VALUES ($1, 'prof-valid-iface', $2, $3, $4, $5, $6, 'direct', 'D:\\profiles\\prof-valid', 'opened', 'UC_CHANNEL_0002')",
     )
     .bind(prof_valid_iface)
     .bind(cohort_id)
@@ -210,6 +252,27 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     .execute(&pool)
     .await
     .expect("Com interface_id válido deve inserir");
+
+    // SP-03-R2 (R-HW-01): Mudar host_id de perfil aberto DEVE ser recusado pelo trigger
+    let host_2_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO hosts (id, label, os_template, gpu_renderer, driver_version, fonts_profile, timezone, locale, display_scale)
+         VALUES ($1, 'host-02', 'win11-23h2', 'RTX 3060', '551.86', 'win11-base', 'America/Sao_Paulo', 'pt-BR', 1.0)",
+    )
+    .bind(host_2_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir host 2");
+
+    let change_opened_host_res = sqlx::query("UPDATE profiles SET host_id = $1 WHERE id = $2")
+        .bind(host_2_id)
+        .bind(prof_valid_iface)
+        .execute(&pool)
+        .await;
+    assert!(
+        change_opened_host_res.is_err(),
+        "R-HW-01: mudar host_id de perfil já aberto deve ser recusado pelo trigger do banco"
+    );
 
     // 5. R-SEC-02: allowlist_entries.mode = 'enforce' exige approved_by não nulo
     let bad_allowlist = sqlx::query(
