@@ -26,6 +26,9 @@ pub enum ApiError {
     #[error("requisição inválida: {0}")]
     BadRequest(String),
 
+    #[error("recusado por política (ALT-002): {0}")]
+    PolicyRefused(String),
+
     #[error("erro de banco de dados: {0}")]
     Database(String),
 }
@@ -42,6 +45,11 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(msg) => (
                 StatusCode::BAD_REQUEST,
                 axum::Json(serde_json::json!({ "error": "bad_request", "message": msg })),
+            )
+                .into_response(),
+            ApiError::PolicyRefused(msg) => (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "error": "policy_refused", "message": msg })),
             )
                 .into_response(),
             ApiError::Audit(err) => (

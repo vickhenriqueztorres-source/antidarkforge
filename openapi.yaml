@@ -356,3 +356,79 @@ paths:
       responses:
         "200":
           description: Relatório de integridade da auditoria
+  /profiles/{profile_id}/phase:
+    get:
+      summary: Consulta a fase de vida atual do canal (R-LIF-01..06)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Estado da fase do canal
+  /profiles/{profile_id}/phase/advance:
+    post:
+      summary: Avança a fase do canal (proíbe pular fase inclusive para admin - R-LIF-03)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Fase avançada
+        "403":
+          description: Pulo de fase, tempo mínimo não atingido ou incidentes na fase
+  /profiles/{profile_id}/phase/incident:
+    post:
+      summary: Registra incidente e move canal para resfriando (R-LIF-04)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Canal movido para resfriando
+  /profiles/{profile_id}/actions/upload:
+    post:
+      summary: Valida e registra upload segundo limites da fase (R-LIF-02)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Upload autorizado e contabilizado
+        "403":
+          description: Recusado pelos limites da fase atual
+  /profiles/{profile_id}/actions/metadata-edit:
+    post:
+      summary: Valida e registra edição de metadados segundo limites da fase (R-LIF-02)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Edição autorizada e contabilizada
+        "403":
+          description: Recusado pelos limites da fase atual
+  /profiles/{profile_id}/actions/channel-config:
+    post:
+      summary: Valida e registra alteração de configuração do canal segundo limites da fase (R-LIF-02)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Configuração autorizada e contabilizada
+        "403":
+          description: Recusado pelos limites da fase atual
+  /profiles/{profile_id}/automation:
+    put:
+      summary: Liga ou desliga automação no perfil (exige admin e motivo não vazio - R-MAN-01)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Automação atualizada
+        "403":
+          description: Papel não-admin ou motivo ausente
+  /profiles/{profile_id}/media/reuse-override:
+    post:
+      summary: Autoriza override de reuso de mídia (exige admin e motivo registrado - D-13)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Override registrado
+        "403":
+          description: Papel não-admin ou motivo ausente

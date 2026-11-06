@@ -80,6 +80,38 @@ pub fn build_router(state: AppState) -> Router {
             "/profiles/:profile_id/state",
             put(routes::profiles::update_profile_state),
         )
+        .route(
+            "/profiles/:profile_id/phase",
+            get(routes::profiles::get_profile_phase),
+        )
+        .route(
+            "/profiles/:profile_id/phase/advance",
+            post(routes::profiles::advance_profile_phase),
+        )
+        .route(
+            "/profiles/:profile_id/phase/incident",
+            post(routes::profiles::record_phase_incident),
+        )
+        .route(
+            "/profiles/:profile_id/actions/upload",
+            post(routes::profiles::register_upload_action),
+        )
+        .route(
+            "/profiles/:profile_id/actions/metadata-edit",
+            post(routes::profiles::register_metadata_edit_action),
+        )
+        .route(
+            "/profiles/:profile_id/actions/channel-config",
+            post(routes::profiles::register_channel_config_action),
+        )
+        .route(
+            "/profiles/:profile_id/automation",
+            put(routes::profiles::update_profile_automation),
+        )
+        .route(
+            "/profiles/:profile_id/media/reuse-override",
+            post(routes::profiles::override_media_reuse),
+        )
         .route("/runs", post(routes::runs::start_run))
         .route("/runs/:run_id", get(routes::runs::get_run))
         .route("/runs/:run_id/end", post(routes::runs::end_run))
@@ -793,5 +825,553 @@ mod tests {
             .expect("deve abrir incidente quando canário degrada");
         assert_eq!(incident.suspected_build_id, Some(canary_build_id));
         assert_eq!(incident.suspect_kind, CanarySuspectKind::CanaryBuildSuspect);
+    }
+
+    #[tokio::test]
+    async fn test_sp04_r2_alt002_lifecycle_limits_automation_admin_and_media_reuse_override() {
+        let pool = antidetect_core::db::create_pool(&test_db_url(), 5)
+            .await
+            .expect("conexão com postgres");
+        antidetect_core::db::run_migrations(&pool)
+            .await
+            .expect("migrations executadas");
+
+        sqlx::query("DELETE FROM audit_events")
+            .execute(&pool)
+            .await
+            .expect("limpeza inicial de audit_events");
+
+        let build_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO builds (id, channel, chromium_version, patch_set, integrity_budget, binary_sha256, status)
+             VALUES ($1, 'stable-N', $2, 'fork-a-2mod', 'v3.0', 'deadbeef', 'stable')",
+        )
+        .bind(build_id)
+        .bind(format!("124.0.{}", &build_id.to_string()[..6]))
+        .execute(&pool)
+        .await
+        .expect("build base inserida");
+
+        let secret = JwtSecret::from_str_checked("sp04-r2-super-secret-key-from-env-fixture")
+            .expect("segredo válido");
+        let state = AppState::new(pool.clone(), secret.clone());
+        let mut app = build_router(state.clone());
+
+        let exp = (Utc::now() + ChronoDuration::hours(2)).timestamp();
+        let prof_new_id = Uuid::new_v4();
+        let prof_imported_id = Uuid::new_v4();
+
+        let operator_token = encode_jwt(
+            &Claims {
+                sub: "operator-r2".to_string(),
+                role: Role::Operator,
+                exp,
+                run_id: None,
+                allowed_profiles: Some(vec![prof_new_id, prof_imported_id]),
+            },
+            &secret,
+        )
+        .unwrap();
+
+        let admin_token = encode_jwt(
+            &Claims {
+                sub: "admin-r2".to_string(),
+                role: Role::Admin,
+                exp,
+                run_id: None,
+                allowed_profiles: None,
+            },
+            &secret,
+        )
+        .unwrap();
+
+        // Cria host e cohort
+        let host_id = Uuid::new_v4();
+        let (st_host, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/hosts")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": host_id,
+                        "label": "sp04-r2-host",
+                        "os_template": "Win11-23H2",
+                        "gpu_renderer": "ANGLE (NVIDIA RTX 3060)",
+                        "driver_version": "31.0.15.4633",
+                        "fonts_profile": "win11-default",
+                        "timezone": "America/Sao_Paulo",
+                        "locale": "pt-BR",
+                        "display_scale": 1.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_host, StatusCode::CREATED);
+
+        let cohort_id = Uuid::new_v4();
+        let (st_cohort, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/cohorts")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": cohort_id,
+                        "host_id": host_id,
+                        "build_channel": "stable-N",
+                        "max_profiles": 15
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cohort, StatusCode::CREATED);
+
+        // 1. Cria canal novo: entra em 'novo' e automation_enabled = false (D-14, R-MAN-01, R-LIF-01)
+        let (st_create_new, new_prof_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/profiles")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": prof_new_id,
+                        "name": "canal-novo",
+                        "cohort_id": cohort_id,
+                        "build_id": build_id,
+                        "fingerprint_id": Uuid::new_v4(),
+                        "network_mode": "direct",
+                        "data_dir": format!("D:/profiles/{prof_new_id}"),
+                        "status": "ready",
+                        "channel_id": format!("UC{}", &prof_new_id.simple().to_string()[..16]),
+                        "operator_checklist_confirmed": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_create_new, StatusCode::CREATED);
+        assert_eq!(new_prof_json["automation_enabled"].as_bool(), Some(false));
+        assert_eq!(
+            new_prof_json["operator_checklist_confirmed_by"].as_str(),
+            Some("operator-r2")
+        );
+
+        let (st_phase, phase_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/profiles/{prof_new_id}/phase"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_phase, StatusCode::OK);
+        assert_eq!(phase_json["current_phase"].as_str(), Some("novo"));
+
+        // 2. R-LIF-02: Perfil em 'novo' NÃO consegue registrar upload nem editar metadados; configuração só perfil básico 1 vez
+        let (st_upload_novo, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/actions/upload"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "title": "video-proibido-em-novo" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_upload_novo,
+            StatusCode::FORBIDDEN,
+            "R-LIF-02: upload em fase 'novo' deve ser recusado"
+        );
+
+        let (st_edit_novo, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/actions/metadata-edit"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "video_id": "v1", "field": "title" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_edit_novo,
+            StatusCode::FORBIDDEN,
+            "R-LIF-02: edição de metadados em fase 'novo' deve ser recusada"
+        );
+
+        // Configuração básica 1ª vez é aceita; 2ª vez é recusada
+        let (st_cfg_1, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/actions/channel-config"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "is_basic_profile": true, "setting_name": "avatar_banner" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cfg_1, StatusCode::OK);
+
+        let (st_cfg_2, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/actions/channel-config"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "is_basic_profile": true, "setting_name": "second_change" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_cfg_2,
+            StatusCode::FORBIDDEN,
+            "R-LIF-02: segunda alteração de configuração em 'novo' deve ser recusada"
+        );
+
+        // 3. R-LIF-03: Pular fase ('novo' -> 'ativo') é recusado inclusive para admin; avançar antes do tempo mínimo (14d) também é recusado
+        let (st_skip_admin, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/phase/advance"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "target_phase": "ativo", "reason": "admin tentando pular" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_skip_admin,
+            StatusCode::FORBIDDEN,
+            "R-LIF-03: pular fase deve ser recusado inclusive para admin"
+        );
+
+        let (st_early_admin, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/phase/advance"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "target_phase": "aquecendo", "reason": "antes de 14 dias" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_early_admin,
+            StatusCode::FORBIDDEN,
+            "R-LIF-03: avançar antes do tempo mínimo deve ser recusado inclusive para admin"
+        );
+
+        // Retrocede phase_started_at em 15 dias para permitir avanço 'novo' -> 'aquecendo'
+        sqlx::query(
+            "UPDATE profile_phase SET phase_started_at = now() - interval '15 days' WHERE profile_id = $1",
+        )
+        .bind(prof_new_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (st_adv_aquecendo, adv_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/phase/advance"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "target_phase": "aquecendo", "reason": "14 dias sem incidente" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_adv_aquecendo, StatusCode::OK);
+        assert_eq!(adv_json["current_phase"].as_str(), Some("aquecendo"));
+
+        // Em 'aquecendo': 1 upload por semana permitido, 2º recusado (R-LIF-02)
+        let (st_up_aq1, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/actions/upload"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "title": "primeiro-video-aquecendo" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_up_aq1, StatusCode::OK);
+
+        let (st_up_aq2, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/actions/upload"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "title": "segundo-video-aquecendo-bloqueado" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_up_aq2,
+            StatusCode::FORBIDDEN,
+            "R-LIF-02: segundo upload na mesma semana em 'aquecendo' deve ser recusado"
+        );
+
+        // 4. R-LIF-04 e R-LIF-06: Incidente 'egress_changed' leva a 'resfriando', e ao sair volta para 'aquecendo'
+        let (st_inc, inc_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/phase/incident"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "trigger": "egress_changed", "detail": "ASN alterado na sonda" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_inc, StatusCode::OK);
+        assert_eq!(inc_json["current_phase"].as_str(), Some("resfriando"));
+        assert_eq!(inc_json["previous_phase"].as_str(), Some("aquecendo"));
+
+        // Em 'resfriando', upload é recusado
+        let (st_up_cool, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/actions/upload"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "title": "video-em-resfriando" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_up_cool, StatusCode::FORBIDDEN);
+
+        // 5. R-LIF-05: Canal antigo importado entra diretamente como 'ativo'
+        let (st_imp, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/profiles")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": prof_imported_id,
+                        "name": "canal-importado",
+                        "cohort_id": cohort_id,
+                        "build_id": build_id,
+                        "fingerprint_id": Uuid::new_v4(),
+                        "network_mode": "direct",
+                        "data_dir": format!("D:/profiles/{prof_imported_id}"),
+                        "status": "ready",
+                        "channel_id": format!("UC{}", &prof_imported_id.simple().to_string()[..16]),
+                        "is_existing_channel_with_history": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_imp, StatusCode::CREATED);
+
+        let (_, imp_phase_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/profiles/{prof_imported_id}/phase"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            imp_phase_json["current_phase"].as_str(),
+            Some("ativo"),
+            "R-LIF-05: canal antigo importado deve entrar como 'ativo'"
+        );
+
+        // 6. R-MAN-01: Ligar automação exige admin E motivo não vazio
+        let (st_auto_op, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/profiles/{prof_new_id}/automation"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "enabled": true, "reason": "tentativa por operator" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_auto_op,
+            StatusCode::FORBIDDEN,
+            "R-MAN-01: operator não pode ligar automação"
+        );
+
+        let (st_auto_no_reason, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/profiles/{prof_new_id}/automation"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "enabled": true, "reason": "   " }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_auto_no_reason,
+            StatusCode::FORBIDDEN,
+            "R-MAN-01: admin sem motivo não pode ligar automação"
+        );
+
+        let (st_auto_ok, auto_ok_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/profiles/{prof_new_id}/automation"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "enabled": true, "reason": "teste controlado de superfície de baixo risco" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_auto_ok, StatusCode::OK);
+        assert_eq!(auto_ok_json["automation_enabled"].as_bool(), Some(true));
+
+        // 7. D-13: Override de reuso de mídia exige admin E motivo não vazio
+        let media_id = Uuid::new_v4();
+        let (st_ovr_op, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/media/reuse-override"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "media_asset_id": media_id, "reason": "operator tentando override" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_ovr_op,
+            StatusCode::FORBIDDEN,
+            "D-13: operator não pode aprovar override de reuso de mídia"
+        );
+
+        let (st_ovr_no_reason, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/media/reuse-override"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "media_asset_id": media_id, "reason": "" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_ovr_no_reason,
+            StatusCode::FORBIDDEN,
+            "D-13: admin sem motivo não pode aprovar override de reuso de mídia"
+        );
+
+        let (st_ovr_ok, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/profiles/{prof_new_id}/media/reuse-override"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "media_asset_id": media_id, "reason": "falso-positivo verificado manualmente" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ovr_ok, StatusCode::OK);
+
+        // Limpa registros criados no teste
+        let _ = sqlx::query("DELETE FROM profiles WHERE id IN ($1, $2)")
+            .bind(prof_new_id)
+            .bind(prof_imported_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM cohorts WHERE id = $1")
+            .bind(cohort_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM hosts WHERE id = $1")
+            .bind(host_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM builds WHERE id = $1")
+            .bind(build_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM audit_events")
+            .execute(&pool)
+            .await;
     }
 }
