@@ -11,6 +11,7 @@ pub mod mode;
 pub mod parity;
 pub mod profile;
 pub mod session;
+pub mod snapshot;
 pub mod telemetry;
 pub mod timeline;
 pub mod warmup;

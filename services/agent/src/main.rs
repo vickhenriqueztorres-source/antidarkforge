@@ -1,6 +1,6 @@
-//! Serviço Agent local (bootstrap SP-00).
-// TODO(SP-14): implementar shutdown.rs.
-// TODO(SP-15): implementar pull.rs sem expor porta de entrada em operação remota.
+//! Serviço Agent local (SP-14 / SP-15).
+
+pub mod shutdown;
 
 use std::net::SocketAddr;
 use std::path::Path;

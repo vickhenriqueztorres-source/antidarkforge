@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod backup;
+
 /// Retorna o identificador do crate.
 pub fn crate_id() -> &'static str {
     "vault"

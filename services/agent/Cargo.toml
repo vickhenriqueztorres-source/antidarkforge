@@ -8,4 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 antidetect_core = { package = "core", path = "../../crates/core" }
+serde.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+uuid.workspace = true
