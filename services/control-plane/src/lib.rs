@@ -115,6 +115,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs", post(routes::runs::start_run))
         .route("/runs/:run_id", get(routes::runs::get_run))
         .route("/runs/:run_id/end", post(routes::runs::end_run))
+        .route(
+            "/builds/:build_id/parity-report",
+            post(routes::runs::record_build_parity_report),
+        )
+        .route(
+            "/builds/:build_id/parity-gate",
+            get(routes::runs::get_build_parity_gate),
+        )
+        .route(
+            "/builds/:build_id/identity-path",
+            put(routes::runs::switch_build_identity_path),
+        )
         .route("/network/events", get(routes::network::list_network_events))
         .route("/network/bypass", get(routes::network::list_network_bypass))
         .route("/audit/verify", get(routes::network::verify_audit_endpoint))
@@ -247,11 +259,11 @@ mod tests {
             .await
             .expect("limpeza inicial de audit_events");
 
-        // Garante que existe uma build para criar perfil e iniciar run
+        // Garante que existe uma build (com paridade green para o teste base de token de run)
         let build_id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO builds (id, channel, chromium_version, patch_set, integrity_budget, binary_sha256, status)
-             VALUES ($1, 'stable-N', $2, 'fork-a-2mod', 'v3.0', 'deadbeef', 'stable')",
+            "INSERT INTO builds (id, channel, chromium_version, patch_set, integrity_budget, binary_sha256, status, parity_status)
+             VALUES ($1, 'stable-N', $2, 'fork-a-2mod', 'v3.0', 'deadbeef', 'stable', 'green')",
         )
         .bind(build_id)
         .bind(format!("124.0.{}", &build_id.to_string()[..6]))
@@ -1356,6 +1368,391 @@ mod tests {
         let _ = sqlx::query("DELETE FROM profiles WHERE id IN ($1, $2)")
             .bind(prof_new_id)
             .bind(prof_imported_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM cohorts WHERE id = $1")
+            .bind(cohort_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM hosts WHERE id = $1")
+            .bind(host_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM builds WHERE id = $1")
+            .bind(build_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM audit_events")
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_sp04_r3_alt003_parity_gate_d19_path_lock_and_d20_x_client_data_guard() {
+        let pool = antidetect_core::db::create_pool(&test_db_url(), 5)
+            .await
+            .expect("conexão com postgres");
+        antidetect_core::db::run_migrations(&pool)
+            .await
+            .expect("migrations executadas");
+
+        sqlx::query("DELETE FROM audit_events")
+            .execute(&pool)
+            .await
+            .expect("limpeza inicial de audit_events");
+
+        // Build criada inicialmente com parity_status default ('pending') e identity_path ('fork_a')
+        let build_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO builds (id, channel, chromium_version, patch_set, integrity_budget, binary_sha256, status)
+             VALUES ($1, 'stable-N', $2, 'fork-a-2mod', 'v3.0', 'deadbeef', 'stable')",
+        )
+        .bind(build_id)
+        .bind(format!("130.0.{}", &build_id.to_string()[..6]))
+        .execute(&pool)
+        .await
+        .expect("build base inserida");
+
+        let secret = JwtSecret::from_str_checked("sp04-r3-super-secret-key-from-env-fixture")
+            .expect("segredo válido");
+        let state = AppState::new(pool.clone(), secret.clone());
+        let mut app = build_router(state.clone());
+
+        let exp = (Utc::now() + ChronoDuration::hours(2)).timestamp();
+        let real_profile_id = Uuid::new_v4();
+        let synthetic_profile_id = Uuid::new_v4();
+
+        let operator_token = encode_jwt(
+            &Claims {
+                sub: "operator-r3".to_string(),
+                role: Role::Operator,
+                exp,
+                run_id: None,
+                allowed_profiles: Some(vec![real_profile_id, synthetic_profile_id]),
+            },
+            &secret,
+        )
+        .unwrap();
+
+        let admin_token = encode_jwt(
+            &Claims {
+                sub: "admin-r3".to_string(),
+                role: Role::Admin,
+                exp,
+                run_id: None,
+                allowed_profiles: None,
+            },
+            &secret,
+        )
+        .unwrap();
+
+        // Cria host e cohort
+        let host_id = Uuid::new_v4();
+        let (st_host, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/hosts")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": host_id,
+                        "label": "sp04-r3-host",
+                        "os_template": "Win11-23H2",
+                        "gpu_renderer": "ANGLE (NVIDIA RTX 3060)",
+                        "driver_version": "31.0.15.4633",
+                        "fonts_profile": "win11-default",
+                        "timezone": "America/Sao_Paulo",
+                        "locale": "pt-BR",
+                        "display_scale": 1.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_host, StatusCode::CREATED);
+
+        let cohort_id = Uuid::new_v4();
+        let (st_cohort, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/cohorts")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": cohort_id,
+                        "host_id": host_id,
+                        "build_channel": "stable-N",
+                        "max_profiles": 15
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cohort, StatusCode::CREATED);
+
+        // Cria perfil real (is_synthetic = false) e perfil sintético (is_synthetic = true)
+        let (st_real, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/profiles")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": real_profile_id,
+                        "name": "real-prof-r3",
+                        "cohort_id": cohort_id,
+                        "build_id": build_id,
+                        "fingerprint_id": Uuid::new_v4(),
+                        "network_mode": "direct",
+                        "data_dir": format!("D:/profiles/{real_profile_id}"),
+                        "status": "ready",
+                        "is_synthetic": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_real, StatusCode::CREATED);
+
+        let (st_syn, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/profiles")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": synthetic_profile_id,
+                        "name": "synthetic-prof-r3",
+                        "cohort_id": cohort_id,
+                        "build_id": build_id,
+                        "fingerprint_id": Uuid::new_v4(),
+                        "network_mode": "direct",
+                        "data_dir": format!("D:/profiles/{synthetic_profile_id}"),
+                        "status": "ready",
+                        "is_synthetic": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_syn, StatusCode::CREATED);
+
+        // 1. Consulta estado inicial da trava: pending -> gate_state = closed, real_profiles_allowed = false
+        let (st_gate_init, gate_init_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/builds/{build_id}/parity-gate"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_gate_init, StatusCode::OK);
+        assert_eq!(gate_init_json["parity_status"].as_str(), Some("pending"));
+        assert_eq!(gate_init_json["identity_path"].as_str(), Some("fork_a"));
+        assert_eq!(gate_init_json["gate_state"].as_str(), Some("closed"));
+        assert_eq!(gate_init_json["real_profiles_allowed"].as_bool(), Some(false));
+
+        // 2. R-PAR-07: Tentar iniciar run de perfil real com build 'pending' DEVE ser bloqueado (403)
+        let (st_run_pending, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/runs")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": real_profile_id,
+                        "build_id": build_id,
+                        "agent_id": "agent-r3",
+                        "fingerprint_checksum": "chk-r3"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_run_pending,
+            StatusCode::FORBIDDEN,
+            "R-PAR-07: perfil real não pode abrir com paridade pending"
+        );
+
+        // 3. D-20 / R-PAR-03: Tentar registrar relatório com X-Client-Data forjado ou iniciar run com X-Client-Data sintético DEVE ser recusado (403)
+        let (st_forged_rep, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/builds/{build_id}/parity-report"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "reference_version": "130.0.6723.58",
+                        "identity_path": "fork_a",
+                        "x_client_data_status": "forged_synthetic_header",
+                        "diffs": [],
+                        "blocking_diff_count": 0,
+                        "verdict": "green"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_forged_rep,
+            StatusCode::FORBIDDEN,
+            "D-20: control-plane deve recusar x_client_data_status inventado"
+        );
+
+        let (st_forged_run, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/runs")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": synthetic_profile_id,
+                        "build_id": build_id,
+                        "agent_id": "agent-r3",
+                        "fingerprint_checksum": "chk-r3",
+                        "custom_x_client_data": "CIi2yQEIpbbJAQ=="
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_forged_run,
+            StatusCode::FORBIDDEN,
+            "D-20: control-plane deve recusar injeção de custom_x_client_data no run"
+        );
+
+        // 4. Registra relatório RED honesto (X-Client-Data ausente no fork reportado como diferença)
+        let (st_red_rep, red_rep_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/builds/{build_id}/parity-report"))
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "reference_version": "130.0.6723.58",
+                        "identity_path": "fork_a",
+                        "x_client_data_status": "absent_reported",
+                        "diffs": [{"surface": "x_client_data", "severity": "blocking"}],
+                        "blocking_diff_count": 1,
+                        "verdict": "red"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_red_rep, StatusCode::CREATED);
+        assert_eq!(red_rep_json["gate_state"].as_str(), Some("closed"));
+        assert_eq!(red_rep_json["real_profiles_allowed"].as_bool(), Some(false));
+
+        // Com paridade RED, perfil real continua bloqueado (R-PAR-07), mas perfil sintético ABRE (R-PAR-06)
+        let (st_run_red_real, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/runs")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": real_profile_id,
+                        "build_id": build_id,
+                        "agent_id": "agent-r3",
+                        "fingerprint_checksum": "chk-r3"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_run_red_real, StatusCode::FORBIDDEN);
+
+        let (st_run_red_syn, syn_run_json) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/runs")
+                .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "profile_id": synthetic_profile_id,
+                        "build_id": build_id,
+                        "agent_id": "agent-r3-diag",
+                        "fingerprint_checksum": "chk-r3-diag"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_run_red_syn,
+            StatusCode::CREATED,
+            "R-PAR-06: perfil sintético deve abrir mesmo com trava fechada (red)"
+        );
+        let syn_run_id = Uuid::parse_str(syn_run_json["id"].as_str().unwrap()).unwrap();
+
+        // 5. D-19 / R-PAR-05: Tentativa de agente autônomo trocar para Caminho B DEVE ser recusada (mesmo com token admin)
+        let (st_auto_b, _) = call_app(
+            &mut app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/builds/{build_id}/identity-path"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_path": "third_party_b",
+                        "is_autonomous_agent": true,
+                        "operator_reason": "agente tentando trocar sozinho"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_auto_b,
+            StatusCode::FORBIDDEN,
+            "D-19: agente autônomo NUNCA pode trocar para o Caminho B"
+        );
+
+        // Limpa dados criados no teste
+        let _ = sqlx::query("DELETE FROM runs WHERE id = $1")
+            .bind(syn_run_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM profiles WHERE id IN ($1, $2)")
+            .bind(real_profile_id)
+            .bind(synthetic_profile_id)
             .execute(&pool)
             .await;
         let _ = sqlx::query("DELETE FROM cohorts WHERE id = $1")
