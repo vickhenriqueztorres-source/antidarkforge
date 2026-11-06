@@ -25,6 +25,7 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     // Limpa dados anteriores para execução determinística do teste
     sqlx::query(
         "TRUNCATE TABLE
+            build_parity_reports,
             egress_probe,
             media_asset,
             phase_event,
@@ -51,7 +52,7 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     .await
     .expect("Truncate deve funcionar");
 
-    // 1. Verifica que todas as 15 tabelas da §10 + 5 tabelas da ALT-002 (SP-03-R2) e a view v_network_bypass existem
+    // 1. Verifica que todas as 15 tabelas da §10 + 5 tabelas da ALT-002 (SP-03-R2) + 1 tabela da ALT-003 (SP-03-R3) e a view v_network_bypass existem
     let expected_tables = [
         "hosts",
         "host_interfaces",
@@ -73,6 +74,7 @@ async fn test_sp03_schema_constraints_and_business_rules() {
         "phase_event",
         "media_asset",
         "egress_probe",
+        "build_parity_reports",
     ];
     for table_name in expected_tables {
         let exists: bool = sqlx::query_scalar(
@@ -297,6 +299,117 @@ async fn test_sp03_schema_constraints_and_business_rules() {
     .execute(&pool)
     .await
     .expect("Allowlist em modo enforce com approved_by deve ser aceita");
+
+    // 5b. SP-03-R3 (ALT-003): Trava de paridade da build (R-PAR-07), perfil sintético (R-PAR-06), Caminho A default (D-19) e X-Client-Data (D-20)
+    let build_row = sqlx::query("SELECT parity_status, identity_path FROM builds WHERE id = $1")
+        .bind(build_id)
+        .fetch_one(&pool)
+        .await
+        .expect("Deve consultar build");
+    let initial_parity_status: String = build_row.try_get("parity_status").unwrap();
+    let initial_identity_path: String = build_row.try_get("identity_path").unwrap();
+    assert_eq!(initial_parity_status, "pending");
+    assert_eq!(
+        initial_identity_path, "fork_a",
+        "D-19: identity_path default no banco deve ser fork_a"
+    );
+
+    // Com parity_status = 'pending', abrir run para perfil real (is_synthetic = false) DEVE falhar (R-PAR-07)
+    let blocked_pending_run = sqlx::query(
+        "INSERT INTO runs (id, profile_id, build_id, agent_id, pid, fingerprint_checksum)
+         VALUES ($1, $2, $3, 'agent-01', 4100, 'chk-001')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(prof_valid_iface)
+    .bind(build_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        blocked_pending_run.is_err(),
+        "R-PAR-07: perfil real não pode abrir run com build em parity_status = 'pending'"
+    );
+
+    // D-20: Tentar registrar relatório com x_client_data_status inventado/forjado DEVE falhar no CHECK
+    let forged_xcd_report = sqlx::query(
+        "INSERT INTO build_parity_reports (id, build_id, reference_version, identity_path, x_client_data_status, diffs, blocking_diff_count, verdict)
+         VALUES ($1, $2, '130.0.6723.58', 'fork_a', 'forged_synthetic', '[]'::jsonb, 0, 'green')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(build_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        forged_xcd_report.is_err(),
+        "D-20: build_parity_reports deve rejeitar x_client_data_status sintético/forjado"
+    );
+
+    // Registra relatório de paridade RED (ex.: X-Client-Data ausente no fork e reportado) e atualiza build para 'red'
+    let red_report_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO build_parity_reports (id, build_id, reference_version, identity_path, x_client_data_status, diffs, blocking_diff_count, verdict)
+         VALUES ($1, $2, '130.0.6723.58', 'fork_a', 'absent_reported', '[{\"surface\":\"x_client_data\",\"severity\":\"blocking\"}]'::jsonb, 1, 'red')",
+    )
+    .bind(red_report_id)
+    .bind(build_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir relatório de paridade red");
+
+    sqlx::query("UPDATE builds SET parity_status = 'red', parity_report_id = $1 WHERE id = $2")
+        .bind(red_report_id)
+        .bind(build_id)
+        .execute(&pool)
+        .await
+        .expect("Deve atualizar build para parity_status = 'red'");
+
+    // Com parity_status = 'red', abrir run para perfil real DEVE continuar bloqueado (R-PAR-07)
+    let blocked_red_run = sqlx::query(
+        "INSERT INTO runs (id, profile_id, build_id, agent_id, pid, fingerprint_checksum)
+         VALUES ($1, $2, $3, 'agent-01', 4100, 'chk-001')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(prof_valid_iface)
+    .bind(build_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        blocked_red_run.is_err(),
+        "R-PAR-07: perfil real não pode abrir run com build em parity_status = 'red'"
+    );
+
+    // R-PAR-06: Perfil sintético (is_synthetic = true) PODE abrir mesmo com parity_status = 'red'
+    let prof_synthetic = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO profiles (id, name, cohort_id, build_id, seed_enc, fingerprint_id, interface_id, network_mode, data_dir, status, is_synthetic)
+         VALUES ($1, 'prof-synthetic-diag', $2, $3, $4, $5, $6, 'direct', 'D:\\profiles\\prof-synthetic', 'opened', true)",
+    )
+    .bind(prof_synthetic)
+    .bind(cohort_id)
+    .bind(build_id)
+    .bind(vec![9u8, 9, 9, 9])
+    .bind(Uuid::new_v4())
+    .bind(iface1_id)
+    .execute(&pool)
+    .await
+    .expect("Deve inserir perfil sintético");
+
+    sqlx::query(
+        "INSERT INTO runs (id, profile_id, build_id, agent_id, pid, fingerprint_checksum)
+         VALUES ($1, $2, $3, 'agent-diag', 4200, 'chk-diag')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(prof_synthetic)
+    .bind(build_id)
+    .execute(&pool)
+    .await
+    .expect("R-PAR-06: perfil sintético deve poder abrir run mesmo com parity_status = 'red'");
+
+    // Promove a build de teste para 'green' para que o teste seguinte (item 6) de run em perfil real prossiga
+    sqlx::query("UPDATE builds SET parity_status = 'green' WHERE id = $1")
+        .bind(build_id)
+        .execute(&pool)
+        .await
+        .expect("Deve atualizar build para green para teste de run em perfil real");
 
     // 6. R-SEC-03 e R-SEC-05: View v_network_bypass (run_id IS NULL) e reconstrução de traffic_daily
     let run_id = Uuid::new_v4();
