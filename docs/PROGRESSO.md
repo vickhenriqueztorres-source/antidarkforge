@@ -24,8 +24,8 @@
 | SP-04-R3 | concluído | `a464fc3` | `cargo test -p control-plane` (9 passed), `cargo clippy -p control-plane --tests -- -D warnings` (OK) | Retrofit ALT-003: trava `R-PAR-07` no control plane, bloqueio de troca autônoma para Caminho B (`D-19`), proibição de `X-Client-Data` inventado (`D-20`) |
 | SP-05-R3 | concluído | `13983db` | `cargo test -p core --test integrity` (2 passed), `cargo test -p control-plane` (9 passed), `cargo clippy -p core -p control-plane --tests -- -D warnings` (OK) | Retrofit ALT-003: `BuildCatalog` com `parity_status` e `identity_path`, gate de integridade contra `X-Client-Data` forjado (`D-20`) |
 | SP-06-R3 | concluído | `7593d97` | `cargo test -p fingerprint` (6 passed incl. `fingerprint_regression`), `cargo clippy -p fingerprint --tests -- -D warnings` (OK) | Retrofit ALT-003: validação em `fingerprint` proibindo injeção de `X-Client-Data` sintético ou hints falsificados (`D-20`, `R-PAR-03`) |
-| SP-09 | em-andamento | — | — | Inclui itens de `SP-09-R2` (ALT-002) |
-| SP-10 | pendente | — | — | Inclui itens de `SP-10-R2` (ALT-002: Persona, Fases 3.3, Monitor de desvio) |
+| SP-09 | concluído | `66706ad` | `cargo test -p network` (9 passed incl. `contract_network`), `cargo clippy -p network -p control-plane --tests -- -D warnings` (OK) | Inclui `SP-09-R2` (ALT-002): ETW c/ spool em disco, bypass + quarentena, 5x mediana e 200 conexões, sonda TCP/IP passiva, coerência de latência, `cross_channel` Studio e nota de proxy |
+| SP-10 | em-andamento | — | — | Inclui itens de `SP-10-R2` (ALT-002: Persona, Fases 3.3, Monitor de desvio) |
 | SP-11 | pendente | — | — | Inclui itens de `SP-11-R2` (ALT-002) e `SP-11-R3` (ALT-003: trava de paridade visível) |
 | SP-12 | pendente | — | — | Inclui itens de `SP-12-R2` (ALT-002) e `SP-12-R3` (ALT-003: relatório de paridade e estado da trava) |
 | SP-14 | pendente | — | — | Inclui itens de `SP-14-R2` (ALT-002) e `SP-14-R3` (ALT-003: caos de trava de paridade fechada) |
