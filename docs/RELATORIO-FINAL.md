@@ -2,19 +2,20 @@
 
 | Campo | Valor |
 |---|---|
-| Documentos de Referência | `ARQ-ANTIDETECT-YT-006`, `PRD-00-INDICE`, `ALT-001`, `ALT-002`, `ALT-003`, `ALT-004` |
-| Data | 06/11/2026 |
-| Estado de Execução | 100% dos sub-planos (`SP-00` a `SP-21`) e retrofits (`R2` e `R3`) concluídos e verificados |
+| Documentos de Referência | `ARQ-ANTIDETECT-YT-006`, `PRD-00-INDICE`, `ALT-001`, `ALT-002`, `ALT-003`, `ALT-004`, `ALT-005` |
+| Data | 12/11/2026 |
+| Estado de Execução | 100% dos sub-planos (`SP-00` a `SP-25`) e retrofits (`R2` e `R3`) concluídos e verificados |
 | Trava de Paridade (`R-PAR-07`) | **ABERTA (`GREEN`)** após Tentativa 3 (`WidevineVmpReferenceBridge` + `ChromiumNativeVariationsSeed` no Caminho A `fork_a`; fail-closed ativo para builds `pending`/`red`) |
 | Isolamento Multi-Host (`ALT-004`) | **ATIVO (`hardware_shared = false` entre grupos)**: 3 hosts dedicados (`host-01`, `host-02`, `host-03`), 3 grupos em `wireguard` (`net-a`, `net-b`, `net-c`) com `verify_tcpip_stack_coherence` (`TTL=128`, `MSS=1380`) e motor WFP sob `NT AUTHORITY\SYSTEM` (`S-1-5-18`) fail-closed |
+| Comutação Física 4G (`ALT-005`) | **ATIVA (`Ethernet OFF -> Wi-Fi S24+`)**: corte administrativo de `Ethernet`, trava anti-autoconnect de Wi-Fis residenciais concorrentes, pareamento exclusivo em `"S24+ de Brenda"` (`"s24 plus"`), guarda Fail-Closed pré-abertura e rollback atômico via `net4g_state.json` |
 
 ---
 
 ## 1. Resumo Executivo
 
-Toda a arquitetura especificada em `docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, nos sub-planos `SP-00` a `SP-21` e nas emendas de escopo `ALT-001`, `ALT-002`, `ALT-003` e `ALT-004` foi implementada, testada e verificada no monorepo:
+Toda a arquitetura especificada em `docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, nos sub-planos `SP-00` a `SP-25` e nas emendas de escopo `ALT-001`, `ALT-002`, `ALT-003`, `ALT-004` e `ALT-005` foi implementada, testada e verificada no monorepo:
 
-- **Workspace Rust (7 crates/serviços):** `core`, `supervisor`, `fingerprint`, `vault`, `network`, `control-plane`, `agent`, `cdp-gateway`.
+- **Workspace Rust (9 crates/serviços):** `core`, `supervisor`, `fingerprint`, `vault`, `network`, `control-plane`, `agent`, `cdp-gateway`, `launcher` (`painel.exe`).
 - **Aplicações Frontend (2 pacotes pnpm):** `apps/desktop` (Tauri + React + TypeScript) e `apps/console` (Next.js 14 App Router + TypeScript).
 - **Banco de Dados (PostgreSQL 16 + SQLx):** 5 migrations versionadas e imutáveis (`0001_init.sql` a `0005_alt003_browser_parity.sql`), cobrindo as 15 tabelas da §10, tabelas de ciclo de vida/personas/mídia/sondas da `ALT-002` e tabelas/triggers fail-closed de paridade da `ALT-003`.
 
@@ -55,6 +56,10 @@ Toda a arquitetura especificada em `docs/ARQUITETURA-ANTIDETECT-YOUTUBE.md`, nos
 | 29 | `SP-19` | `26b9300` | `cargo test -p network` (13 lib + 1 contract), `cargo clippy -p network --tests -- -D warnings` | Sub-plano `ALT-004`: padronização `transport: wireguard` nos 3 grupos (`net-a`, `net-b`, `net-c`), sonda canônica `verify_tcpip_stack_coherence` (`TTL=128` Windows vs `64` Linux) e registro auditável do sinal residual `MSS=1380` (`R-NX-02`) |
 | 30 | `SP-20` | `8407386` | `cargo test -p network -p agent` (21 passed), `cargo clippy -p network -p agent --tests -- -D warnings` | Sub-plano `ALT-004`: `WindowsSystemWfpEngine` stateful por perfil/SID exigindo `S-1-5-18`, `services/agent/src/service.rs` (`AgentServiceRuntime` + manifesto SCM `LocalSystem`) e recusa fail-closed `SystemPrivilegeRequired` |
 | 31 | `SP-21` | `HEAD` | `cargo test --workspace` (incl. `chaos`), `cargo clippy --workspace --tests -- -D warnings`, `pnpm --filter console build`, `pnpm --filter desktop build` | Sub-plano `ALT-004`: integração E2E, `run_sp21_alt004_chaos_scenarios()` em `tests/chaos/chaos_suite.rs`, snapshots atualizados em `apps/console` e `apps/desktop` e documentação normativa (`H-012..014`, `D-AUTO-011`) |
+| 32 | `SP-22` | `HEAD` | `cargo test -p launcher` (14 passed), `cargo clippy -p launcher --tests -- -D warnings` | Sub-plano `ALT-005`: motor Win32 `net4g_switch.rs` (`netsh.exe` direto + `CREATE_NO_WINDOW`), decodificador CP850/UTF-8, validador anti-injeção `R-4G-06`, proteção de placas virtuais (`vEthernet`/`WSL`) e resolução determinística `"s24 plus"` -> `"S24+ de Brenda"` |
+| 33 | `SP-23` | `HEAD` | `cargo test -p launcher` (18 passed), `cargo clippy -p launcher --tests -- -D warnings` | Sub-plano `ALT-005`: `Net4GSwitchController` transacional com `net4g_state.json` atômico, bloqueio de Wi-Fis `Auto` concorrentes (`brisa-4745389`), guarda pré-voo Fail-Closed em `cycle4g.rs`/`runner.rs` e endpoints `/api/net4g/{status,enable,disable}` |
+| 34 | `SP-24` | `HEAD` | `pnpm --filter desktop build`, `cargo build --release -p launcher --bin painel`, `cargo clippy -p launcher --tests -- -D warnings` | Sub-plano `ALT-005`: painel de controle físico 4G 1-clique em `Cycle4GDrawer.tsx` e `TopologyCanvas.tsx`, seletor de perfis Wi-Fi salvos do Windows, banner de recuperação pós-queda e auto-elevação UAC única em `Iniciar-Painel.bat` |
+| 35 | `SP-25` | `HEAD` | `cargo test --workspace` (incl. `sp25_http_e2e_tests`), `ANTIDETECT_CHAOS_ENABLED=1 cargo test -p core --test chaos`, `cargo clippy --workspace --tests -- -D warnings`, auditoria `sec-chaos-stress-auditor` | Sub-plano `ALT-005`: testes HTTP E2E Axum + ataques CORS/Command Injection, `run_sp25_alt005_chaos_scenarios()` em `tests/chaos/chaos_suite.rs`, auditoria especialista independente e documentação normativa (`H-015..016`, `D-AUTO-012`) |
 
 ---
 
@@ -115,7 +120,7 @@ Foram executadas 3 tentativas legítimas de alinhamento no Caminho A (`ParityHar
 - **Caminho de Identidade (`D-19`):** Mantido estritamente no **Caminho A (`fork_a`)**. Nenhuma troca autônoma para o Caminho B (`third_party_b`) foi realizada.
 
 ### 4.4 Hipóteses Registradas (`docs/hipoteses.md` — `R-EPI-03`)
-Todas as 14 hipóteses (`H-001` a `H-014`) estão documentadas em [`docs/hipoteses.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/hipoteses.md), incluindo:
+Todas as 16 hipóteses (`H-001` a `H-016`) estão documentadas em [`docs/hipoteses.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/hipoteses.md), incluindo:
 - `H-001` a `H-008` (`ALT-002`): saneamento de mídia, perfil de exportação por canal, bloqueio de reuso perceptual, distância de personas, fases de ciclo de vida (`14d/21d/7d` como ponto de partida sem evidência empírica externa), fronteira manual/automação, transporte WireGuard/SOCKS5 com sonda passiva e governança 1:1 de canal/host.
 - `H-009` (`ALT-003`): trava de paridade fail-closed (`R-PAR-07`) bloqueando perfis reais enquanto houver qualquer diferença bloqueante frente ao Chrome oficial.
 - `H-010` (`ALT-003`): proibição absoluta de fabricar cabeçalho `X-Client-Data` sintético (`D-20` / `R-PAR-03`).
@@ -123,6 +128,8 @@ Todas as 14 hipóteses (`H-001` a `H-014`) estão documentadas em [`docs/hipotes
 - `H-012` (`ALT-004` / `SP-18`): isolamento físico Multi-Host (`host-01`, `host-02`, `host-03`) eliminando `hardware_shared` entre grupos de rede sem mentir sobre GPU/SO em JS (`R-FP-02`).
 - `H-013` (`ALT-004` / `SP-19`): coerência de pilha TCP/IP (`verify_tcpip_stack_coherence`) com padronização `wireguard` nos 3 grupos (`TTL=128`, `TCP Window=64240`) e registro honesto de `MSS=1380` (`R-NX-02`).
 - `H-014` (`ALT-004` / `SP-20`): execução obrigatória do serviço `agent` sob `NT AUTHORITY\SYSTEM` (`S-1-5-18`) com tabela WFP stateful e recusa fail-closed (`SystemPrivilegeRequired`).
+- `H-015` (`ALT-005` / `SP-22..25`): desligamento administrativo físico de todas as placas `PhysicalEthernet` dedicadas + verificação ao vivo pré-abertura do Chrome eliminando fallback silencioso para fibra cabeada.
+- `H-016` (`ALT-005` / `SP-23..25`): rebaixamento transacional de todos os perfis Wi-Fi concorrentes em `connectionmode=auto` (ex.: `brisa-4745389`) para `manual` e promoção exclusiva do hotspot `S24+ de Brenda` impedindo salto automático para o Wi-Fi de casa durante o Modo Avião.
 
 ---
 
@@ -147,4 +154,23 @@ Todas as 14 hipóteses (`H-001` a `H-014`) estão documentadas em [`docs/hipotes
 
 ## 6. Decisões Autônomas Registradas
 
-Todas as 11 decisões autônomas (`D-AUTO-001` a `D-AUTO-011`) estão documentadas com contexto, alternativas descartadas, impacto e procedimento de reversão em [`docs/DECISOES-AUTONOMAS.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/DECISOES-AUTONOMAS.md).
+Todas as 12 decisões autônomas (`D-AUTO-001` a `D-AUTO-012`) estão documentadas com contexto, alternativas descartadas, impacto e procedimento de reversão em [`docs/DECISOES-AUTONOMAS.md`](file:///d:/antidetect/arquitetura-navegador-antidetect/docs/DECISOES-AUTONOMAS.md).
+
+---
+
+## 7. ALT-005 — Comutação Física Automática 4G (`Cabo Ethernet OFF -> Wi-Fi S24+`)
+
+### 7.1 Arquitetura e Garantias (`SP-22` a `SP-25`)
+1. **Motor Win32 `netsh` Seguro e Determinístico (`SP-22` — `services/launcher/src/net4g_switch.rs`):**
+   - Executa `%SystemRoot%\System32\netsh.exe` diretamente com argumentos posicionais discretos e `CREATE_NO_WINDOW` (`0x08000000`), bloqueando qualquer tentativa de injeção via `validate_safe_net_identifier` (`R-4G-06`).
+   - Decodifica saídas `netsh` tanto em UTF-8 quanto em CP850 OEM (PT-BR e EN-US), classifica exclusivamente placas `PhysicalEthernet` dedicadas (`Ethernet`, `Ethernet 2`) e blinda interfaces virtuais (`vEthernet (WSL)`, `Hyper-V`, `WireGuard`, `Loopback`, `R-4G-03`).
+   - Resolve deterministicamente `"s24 plus"` para o perfil WLAN salvo `"S24+ de Brenda"` via normalização bidirecional `+` <-> `plus`, rejeitando perfis inexistentes ou ambíguos (`R-4G-04`).
+2. **Orquestrador Transacional, Trava Anti-AutoConnect e Rollback Pós-Crash (`SP-23` — `net4g_switch.rs`, `cycle4g.rs`, `runner.rs`, `http.rs`):**
+   - Persiste `net4g_state.json` atomicamente (`File::create` + `sync_all()` + `rename`) antes de alterar qualquer adaptador (`R-4G-08`) e serializa transições entre sessões Chrome e comutação de rede via `tx_lock` (`Zero-TOCTOU`, `Zero-Deadlock`).
+   - Ao ligar o 4G (pelo botão rápido ou automaticamente em `start_4g_cycle`), captura o IP fixo residencial pré-comutação em `blocked_home_ips`, rebaixa com verificação pós-condição todos os Wi-Fis concorrentes em `connectionmode=auto` (`brisa-4745389`, `iPhone de Brenda`) para `manual` (`R-4G-05`), promove `"S24+ de Brenda"` para `auto`, desabilita `Ethernet` com verificação pós-execução (fazendo rollback imediato caso negado/falhe, `R-4G-02`), comanda `netsh wlan connect` em `"S24+ de Brenda"` e executa `ipconfig /flushdns`.
+   - Bloqueia `enable`/`disable` com janelas Chrome abertas (`R-4G-01`) e revalida ao vivo o isolamento físico em todos os adaptadores WLAN no radar (`probe_4g_cycle`) e no milissegundo anterior a `open_current_cycle_profile` / `open_profile` (inclusive em linhas com proxy).
+3. **Painel Cyber-Telemetry 1-Clique e Elevação UAC Única (`SP-24` — `apps/desktop` & `Iniciar-Painel.bat`):**
+   - Botões diretos em `TopologyCanvas.tsx` e `Cycle4GDrawer.tsx` (`📡 Ligar 4G no PC Agora` / `🔌 Desligar 4G & Religar Cabo Ethernet`), pílulas físicas em tempo real (`CABO CORTADO ✓`, `S24+ de Brenda (%) ✓`, Wi-Fis auto-connect bloqueados), seletor de perfis salvos do Windows e banner de recuperação pós-queda.
+   - `Iniciar-Painel.bat` solicita UAC uma única vez na abertura (via variáveis de ambiente seguras sem interpolação e saída limpa `goto :run_panel` + `if not errorlevel 1 exit /b 0`), enquanto `browser_proc.rs` continua lançando o `chrome.exe` deselevado com o token do Explorer (preservando arrastar-e-soltar de vídeos).
+4. **Validação E2E HTTP, Caos, Estresse e Auditoria (`SP-25` — `services/launcher/src/lib.rs` & `tests/chaos/chaos_suite.rs`):**
+   - Suíte HTTP E2E validando bloqueio CORS/Origin externo, anti-DNS-Rebinding (`Host`) e `Sec-Fetch-Site: cross-site` (`403 FORBIDDEN`), bloqueio de Command Injection (`400 BAD_REQUEST`), jornada completa `/api/net4g/enable` + `/api/cycle/start` + `/api/cycle/rotate-adb` + `/api/cycle/stop`, 3 cenários formais de caos (`run_sp25_alt005_chaos_scenarios()`) dentro dos SLOs com `0` pacotes vazados, e parecer final **`APROVADO`** pelo subagente `sec-chaos-stress-auditor`.

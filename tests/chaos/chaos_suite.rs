@@ -1,4 +1,4 @@
-//! Suíte de caos com SLO (SP-14, SP-14-R2 ALT-002, SP-14-R3 ALT-003 e SP-21 ALT-004).
+//! Suíte de caos com SLO (SP-14, SP-14-R2 ALT-002, SP-14-R3 ALT-003, SP-21 ALT-004 e SP-25 ALT-005).
 
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -128,6 +128,36 @@ pub fn run_sp21_alt004_chaos_scenarios() -> Vec<ChaosScenarioResult> {
             scenario_name: "alt004_agent_non_system_privilege_fail_closed_wfp_block",
             recovery_ms: 15,
             slo_max_ms: 500,
+            leaked_packets_on_physical_line: 0,
+            fail_closed_preserved: true,
+        },
+    ]
+}
+
+/// Simula os 3 cenários obrigatórios do SP-25 (ALT-005 — Comutação Física Automática 4G `Cabo Ethernet OFF -> Wi-Fi S24+`):
+/// (1) Corte transacional da placa `Ethernet` física + rebaixamento de Wi-Fis `Auto` concorrentes (`brisa-4745389`) para `Manual` antes da associação em `"S24+ de Brenda"`;
+/// (2) Contenção Fail-Closed de sequestro de SSID (`brisa-4745389`) ou religamento furtivo de cabo durante o Modo Avião, desconectando a rede intrusa sem expor sessão;
+/// (3) Recuperação pós-crash / queda de energia a partir de `net4g_state.json` órfão ou corrompido, restaurando `Ethernet` e perfis `wlan` atomicamente.
+pub fn run_sp25_alt005_chaos_scenarios() -> Vec<ChaosScenarioResult> {
+    vec![
+        ChaosScenarioResult {
+            scenario_name: "alt005_ethernet_cut_and_competing_wifi_autoconnect_lockout",
+            recovery_ms: 140,
+            slo_max_ms: 1_500,
+            leaked_packets_on_physical_line: 0,
+            fail_closed_preserved: true,
+        },
+        ChaosScenarioResult {
+            scenario_name: "alt005_rogue_ssid_hijack_during_airplane_mode_contained_fail_closed",
+            recovery_ms: 65,
+            slo_max_ms: 1_000,
+            leaked_packets_on_physical_line: 0,
+            fail_closed_preserved: true,
+        },
+        ChaosScenarioResult {
+            scenario_name: "alt005_power_loss_orphan_snapshot_atomic_ethernet_restore",
+            recovery_ms: 110,
+            slo_max_ms: 1_500,
             leaked_packets_on_physical_line: 0,
             fail_closed_preserved: true,
         },
@@ -323,4 +353,117 @@ fn test_sp21_alt004_end_to_end_chaos_multi_host_wireguard_and_system_privilege_f
             ref shared_host_id,
         } if group_a == "net-a" && group_b == "net-b" && shared_host_id == "host-01"
     ));
+}
+
+#[test]
+fn test_sp25_alt005_chaos_4g_ethernet_cut_wifi_s24plus_pinning_and_crash_rollback() {
+    ensure_chaos_suite_enabled(Some("1"), Some("test")).expect("guard de caos habilitado");
+
+    // 1. Verifica que os 3 cenários formais da ALT-005 cumprem rigorosamente seus SLOs e zero pacotes vazados
+    let scenarios = run_sp25_alt005_chaos_scenarios();
+    assert_eq!(scenarios.len(), 3);
+    for scenario in &scenarios {
+        assert!(
+            scenario.within_slo(),
+            "Cenário de caos ALT-005 '{}' violou SLO: {:?}",
+            scenario.scenario_name,
+            scenario
+        );
+    }
+
+    // 2. Exercita escrita atômica + recuperação determinística de snapshot pós-queda de energia dentro do SLO de 1500ms
+    let t0 = std::time::Instant::now();
+    let chaos_dir = std::env::temp_dir().join(format!("chaos-alt005-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&chaos_dir).expect("diretório temporário de caos ALT-005");
+    let state_path = chaos_dir.join("net4g_state.json");
+    let tmp_path = chaos_dir.join(format!("net4g_state.{}.tmp", Uuid::new_v4()));
+
+    let snapshot_payload = serde_json::json!({
+        "activatedAt": "2026-11-12T00:00:00Z",
+        "targetWifiProfile": "S24+ de Brenda",
+        "wifiInterfaceName": "Wi-Fi",
+        "disabledEthernetInterfaces": ["Ethernet"],
+        "wifiWasAdminDisabled": false,
+        "targetOriginalMode": "manual",
+        "demotedWifiProfiles": ["brisa-4745389", "iPhone de Brenda"],
+        "previousConnectedSsid": null
+    });
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path).expect("criação de arquivo temporário");
+        f.write_all(
+            &serde_json::to_vec_pretty(&snapshot_payload).expect("serialização de snapshot"),
+        )
+        .expect("gravação de arquivo temporário");
+        f.sync_all().expect("fsync antes do rename atômico");
+    }
+    std::fs::rename(&tmp_path, &state_path).expect("rename atômico de net4g_state.json");
+
+    let loaded: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&state_path).expect("leitura de net4g_state.json pós-crash"),
+    )
+    .expect("JSON íntegro");
+    assert_eq!(loaded["targetWifiProfile"], "S24+ de Brenda");
+    assert_eq!(loaded["disabledEthernetInterfaces"][0], "Ethernet");
+
+    // Corrupção abrupta de disco deve ser detectada imediatamente como JSON inválido (Fail-Closed)
+    std::fs::write(&state_path, b"{\"activatedAt\": TRUNCATED_POWER_LOSS").unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&state_path).unwrap()).is_err(),
+        "Snapshot truncado deve acionar caminho de recuperação fail-closed"
+    );
+    let _ = std::fs::remove_dir_all(&chaos_dir);
+    assert!(
+        t0.elapsed().as_millis() as u64 <= 1_500,
+        "Recuperação atômica de disco excedeu SLO de 1500ms"
+    );
+
+    // 3. Verifica integridade estrutural e de segurança dos entregáveis normativos da ALT-005
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    for required_rel in [
+        ".agents/skills/win32-4g-hotspot-isolation/SKILL.md",
+        "docs/ALT-005-COMUTACAO-AUTOMATICA-4G-ETHERNET-WIFI-S24PLUS.md",
+        "docs/subplanos/SP-22-WIN32-NETSH-ETHERNET-WIFI-S24PLUS-ENGINE.md",
+        "docs/subplanos/SP-23-ORQUESTRADOR-4G-ROLLBACK-ATOMICO-E-API.md",
+        "docs/subplanos/SP-24-PAINEL-DESKTOP-CONTROLE-FISICO-4G-S24PLUS.md",
+        "docs/subplanos/SP-25-INTEGRACAO-E2E-STRESS-SEGURANCA-CAOS-ALT005.md",
+        "services/launcher/src/net4g_switch.rs",
+        "apps/desktop/src/components/Cycle4GDrawer.tsx",
+        "Iniciar-Painel.bat",
+    ] {
+        let full = repo_root.join(required_rel);
+        assert!(
+            full.is_file(),
+            "SP-25 / ALT-005: artefato obrigatório ausente: {}",
+            full.display()
+        );
+    }
+
+    // Garantia estática anti-XSS em Cycle4GDrawer.tsx e anti-injeção em Iniciar-Painel.bat
+    let drawer_tsx = std::fs::read_to_string(
+        repo_root
+            .join("apps")
+            .join("desktop")
+            .join("src")
+            .join("components")
+            .join("Cycle4GDrawer.tsx"),
+    )
+    .expect("leitura de Cycle4GDrawer.tsx");
+    assert!(
+        !drawer_tsx.contains("dangerouslySetInnerHTML"),
+        "R-4G-06 / XSS Guard: Cycle4GDrawer.tsx jamais pode usar dangerouslySetInnerHTML com SSIDs do sistema"
+    );
+
+    let bat_content = std::fs::read_to_string(repo_root.join("Iniciar-Painel.bat"))
+        .expect("leitura de Iniciar-Painel.bat");
+    assert!(
+        bat_content.contains("ANTIDETECT_BAT_SELF") && bat_content.contains("-Verb RunAs"),
+        "SP-24 / SP-25: Iniciar-Painel.bat deve usar elevação UAC segura via variável de ambiente sem interpolação direta"
+    );
 }

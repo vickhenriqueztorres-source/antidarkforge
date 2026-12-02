@@ -1,0 +1,32 @@
+[package]
+name = "launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "painel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+antidetect_core = { package = "core", path = "../../crates/core" }
+axum.workspace = true
+chrono.workspace = true
+fingerprint = { path = "../../crates/fingerprint" }
+hex.workspace = true
+network = { path = "../../crates/network" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+supervisor = { path = "../../crates/supervisor" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+tower = "0.5"

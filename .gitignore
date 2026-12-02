@@ -23,3 +23,6 @@ apps/desktop/src-tauri/gen/
 !.env.example
 *.pem
 *.key
+
+# Dados locais de perfis e cookies isolados
+dados-perfis/
